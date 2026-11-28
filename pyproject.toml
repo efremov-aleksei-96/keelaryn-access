@@ -1,0 +1,10 @@
+# Bootstrap metadata only. Build configuration and dependencies are deferred to G1.
+[project]
+name = "keelaryn-access"
+version = "0.0.0"
+description = "Planned minimal controlled file access for people and AI"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = []
