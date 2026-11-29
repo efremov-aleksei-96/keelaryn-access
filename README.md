@@ -32,7 +32,7 @@ MCP: launch under the same trusted operator config using the locked disposable v
 PYTHONPATH=src .venv/bin/python -B -m keelaryn_access.mcp_stdio --config /tmp/synthetic-config.json
 ```
 
-Both adapters expose only list_documents, read_document and search_documents and use the same dispatch and result envelope. MCP wraps the result as one TextContent with isError on failure. SDK owns protocol dispatch. Raw newline frames <=16 KiB before decoding; duplicate keys, invalid UTF-8, invalid/oversize/incomplete frames fail closed. Well-framed unknown protocol methods are handled by SDK. Limit 256 frames per MCP process; restart session after exhaustion. Wire response <=128 KiB; result JSON <=96 KiB; config <=16 KiB. File <=2 MiB; page 4..12288 bytes; continuations require exact prior SHA-256. <=40 configured files; search reads <=4 MiB, literal query <=256 characters. No silent partial search. No global atomic snapshot. OS-enforced memory/time/network limits are necessary for stalled pipes/filesystems.
+Both adapters expose only list_documents, read_document and search_documents and use the same dispatch and result envelope. MCP wraps the result as one TextContent with isError on failure. SDK owns protocol dispatch. Raw newline frames <=16 KiB before decoding; duplicate keys, invalid UTF-8, invalid/oversize/incomplete frames fail closed. Well-framed unknown protocol methods are handled by SDK. Limit 256 frames per MCP process; restart session after exhaustion. Reused request IDs (including integer-equivalent strings) are rejected. SDK protocol error responses retain correlation but use fixed public diagnostics. Wire response <=128 KiB; result JSON <=96 KiB; config <=16 KiB. File <=2 MiB; page 4..12288 bytes; continuations require exact prior SHA-256. <=40 configured files; search reads <=4 MiB, literal query <=256 characters. No silent partial search. No global atomic snapshot. OS-enforced memory/time/network limits are necessary for stalled pipes/filesystems.
 
 ## Reproduction
 
@@ -54,7 +54,6 @@ python3.12 -m venv .venv
 .venv/bin/python -m pip --isolated --no-cache-dir download --require-hashes --only-binary=:all: --index-url https://pypi.org/simple -d .wheelhouse -r requirements-g1-linux-cp312-x86_64.txt
 .venv/bin/python -m pip --isolated --no-cache-dir install --no-index --find-links .wheelhouse --no-compile --require-hashes --only-binary=:all: -r requirements-g1-linux-cp312-x86_64.txt
 .venv/bin/python -m pip check
-PYTHONPATH=src .venv/bin/python -B -m unittest discover -s tests -v
 ```
 
 Do not install third-party packages on the operational host. Source execution only, no build-system dependencies. Wheel notices remain in installed dependencies. Use a fresh checkout, venv and wheelhouse. Qualification checks the exact wheel archive hashes, every installed payload byte (except pip bootstrap and generated distribution metadata), and the exact staged payload before and after isolation. Changes require requalification. SDK runtime tests must not be skipped. Current wire tests target the 2025-11-25 handshake; real external transport and other protocol versions are not qualified.
@@ -63,7 +62,7 @@ Do not install third-party packages on the operational host. Source execution on
 
 Before G1 PASS, qualify both adapters using the same fixed launcher on a disposable Linux VM with root-owned synthetic data/config bound read-only outside hidden home, non-root UID, empty capabilities, NoNewPrivileges=yes, ProtectHome=yes, ProtectSystem=strict, PrivateTmp/PrivateDevices/PrivateNetwork=yes, AF_UNIX-only sockets, bounded memory/tasks/lifetime and clean environment. Independently observe actual UID/capabilities/NoNewPrivs, read-only mount, failed data write and read of separate protected fixture, failed AF_INET/AF_INET6 creation, process timeout/cleanup and unchanged data. Compare actual CLI and MCP results and errors. No production data, credentials, persistent unit or B2 changes. The candidate launcher and independent qualification harness are in tests/qualify_disposable.py. It refuses non-hosted or non-explicit execution and uses only uniquely named temporary fixture directories and transient units on a disposable GitHub-hosted VM. Do not run it on the operational host. No main qualification has been executed.
 
-After the clean-venv regression suite and static admission, run the main isolation qualification on the disposable hosted runner:
+After clean installation and static admission, run the main qualification on the disposable hosted runner. The harness verifies installed/source identity, requires the entire regression suite to succeed, rechecks identity, then runs the isolation checks:
 
 ```sh
 PYTHONPATH=src .venv/bin/python -B tests/qualify_disposable.py --disposable

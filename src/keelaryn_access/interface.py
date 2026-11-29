@@ -170,9 +170,23 @@ def startup_path(argv):
     return argv[1]
 
 
-def check_mcp_frame(raw):
+def check_mcp_frame(raw, seen_ids=None):
     """Resource and ambiguity guard only; protocol dispatch belongs to SDK."""
     value = strict_json(raw)
+    if "method" in value and "id" in value:
+        rid = value["id"]
+        if type(rid) not in (int, str):
+            raise AccessError("INVALID")
+        # Same collision domain as the pinned SDK's coerce_request_id.
+        if type(rid) is str:
+            try:
+                rid = int(rid)
+            except ValueError:
+                pass
+        if seen_ids is not None:
+            if rid in seen_ids or len(seen_ids) >= MAX_MESSAGES:
+                raise AccessError("INVALID")
+            seen_ids.add(rid)
     if value.get("method") == "tools/call":
         params = value.get("params")
         if (type(params) is not dict or set(params) - {"name", "arguments", "_meta"}

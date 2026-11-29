@@ -1,5 +1,6 @@
 """SDK-independent stream regressions; real MCP tests are in test_mcp_wire."""
 import io
+import json
 import unittest
 from unittest.mock import patch
 
@@ -47,3 +48,32 @@ class BoundedStreams(unittest.IsolatedAsyncioTestCase):
                 return len(raw)-1
         with self.assertRaisesRegex(AccessError, "^UNAVAILABLE$"):
             await BoundedOutput(Short(), sync).write("{}\n")
+
+    async def test_duplicate_request_id_collision_and_type(self):
+        def msg(rid):
+            return json.dumps({"jsonrpc":"2.0","method":"ping","id":rid}).encode()+b"\n"
+        for other in (7,"7","007","+7"):
+            stream=BoundedInput(io.BytesIO(msg(7)+msg(other)),sync)
+            await stream.__anext__()
+            with self.assertRaisesRegex(AccessError,"^INVALID$"):
+                await stream.__anext__()
+        for rid in (True,None,1.5,[]):
+            with self.assertRaises(AccessError):
+                await BoundedInput(io.BytesIO(msg(rid)),sync).__anext__()
+        stream=BoundedInput(io.BytesIO(msg("alpha")+msg(8)),sync)
+        self.assertEqual(json.loads(await stream.__anext__())["id"],"alpha")
+        self.assertEqual(json.loads(await stream.__anext__())["id"],8)
+
+    async def test_sdk_error_diagnostic_redaction(self):
+        output=io.BytesIO()
+        stream=BoundedOutput(output,sync)
+        for code in (0,-32601):
+            text=json.dumps({"jsonrpc":"2.0","id":7,
+                             "error":{"code":code,"message":"/synthetic/private",
+                                      "data":{"trace":"synthetic secret"}}})+"\n"
+            await stream.write(text)
+        lines=[json.loads(x) for x in output.getvalue().splitlines()]
+        self.assertEqual([x["error"]["code"] for x in lines],[-32603,-32601])
+        self.assertTrue(all(x["id"]==7 and set(x["error"])=={"code","message"}
+                            for x in lines))
+        self.assertNotIn(b"synthetic",output.getvalue())

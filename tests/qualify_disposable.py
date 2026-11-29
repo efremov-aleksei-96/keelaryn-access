@@ -92,12 +92,16 @@ def verify_source(repo, raw_tree):
         actual.update(str(p.relative_to(repo)) for p, st in regular_tree(repo/folder)
                       if stat.S_ISREG(st.st_mode))
     require(actual == set(expected), "untracked or missing source/test file")
+    payload = {}
     for path, digest in expected.items():
         target = repo/path
         require(stat.S_ISREG(target.lstat().st_mode), "unsafe source type")
         raw = target.read_bytes()
         require(hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()
                 == digest, "source blob differs from Git")
+        if path.startswith("src/"):
+            payload[path[4:]] = hashlib.sha256(raw).hexdigest()
+    return payload
 
 
 def readonly_mounts(raw, paths):
@@ -244,9 +248,10 @@ raise SystemExit(0 if all(checks.values()) else 1)
 
 
 class Lab:
-    def __init__(self, site, expected):
+    def __init__(self, site, expected, source):
         self.site = site
         self.expected = expected
+        self.source = source
         self.stage = Path("/run") / ("ag1-" + uuid.uuid4().hex[:16])
         self.fixture = self.stage / "fixture"
         self.docs = self.fixture / "docs"
@@ -268,8 +273,12 @@ class Lab:
         root("install", "-d", "-o", os.geteuid(), "-g", os.getegid(), "-m", "0755",
              "--", self.stage/"src", self.stage/"deps")
         list(regular_tree(REPO/"src"))
-        shutil.copytree(REPO/"src", self.stage/"src", dirs_exist_ok=True,
-                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        for name in sorted(self.source):
+            target = self.stage/"src"/name
+            target.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copyfile(REPO/"src"/name,target)
+            target.chmod(0o644)
+        verify_payload(self.stage/"src",self.source)
         for name in sorted(self.expected):
             target = self.stage/"deps"/name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -431,6 +440,7 @@ class Lab:
                 if proc.poll() is None:
                     proc.kill()
         verify_payload(self.stage/"deps", self.expected)
+        verify_payload(self.stage/"src",self.source)
         require(tree_identity(self.stage)==self.before,"disposable source/data changed")
         print(json.dumps({"cli_mcp_cases":len(cases),"stall":"timeout","unchanged":True}))
 
@@ -469,7 +479,7 @@ def main():
     revision=command(["git","rev-parse","HEAD"]).stdout.decode().strip()
     require(re.fullmatch(r"[0-9a-f]{40}",revision),"source revision unknown")
     command(["git","diff","--quiet","HEAD","--"])
-    verify_source(REPO, command(["git","ls-tree","-r","-z",revision,"--","src","tests",
+    source=verify_source(REPO, command(["git","ls-tree","-r","-z",revision,"--","src","tests",
                                 "README.md","LICENSE","pyproject.toml",LOCK.name]).stdout)
     libc,version=platform.libc_ver()
     require(libc=="glibc" and tuple(map(int,version.split("."))) >= (2,34),
@@ -478,7 +488,16 @@ def main():
     print(json.dumps({"verified_wheel_payload_files":len(expected)}))
     print(json.dumps({"revision":revision,"lock_sha256":hashlib.sha256(LOCK.read_bytes()).hexdigest(),
                       "python":platform.python_version(),"libc":platform.libc_ver()}))
-    lab=Lab(site,expected)
+    # The full suite must succeed after verifying the installed bytes.
+    env={**ENV,"PYTHONPATH":str(REPO/"src"),"PYTHONNOUSERSITE":"1"}
+    subprocess.run([sys.executable,"-B","-m","unittest","discover","-s","tests","-v"],
+                   cwd=REPO,env=env,timeout=180,check=True)
+    site_after,expected_after=locked_site()
+    require(site_after==site and expected_after==expected,"runtime dependency drift")
+    require(verify_source(REPO,command(["git","ls-tree","-r","-z",revision,"--","src","tests",
+                    "README.md","LICENSE","pyproject.toml",LOCK.name]).stdout)==source,
+                    "source drift after regression")
+    lab=Lab(site,expected,source)
     try:
         lab.setup()
         lab.qualify()

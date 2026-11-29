@@ -1,13 +1,14 @@
 """Official SDK stdio adapter; G1 synthetic candidate, not a service installer."""
 import contextlib
 import importlib.metadata
+import json
 import logging
 import os
 import sys
 
 from .interface import (
     TOOLS, MAX_MESSAGES, MAX_WIRE_RESPONSE, check_mcp_frame, execute,
-    load_scope, read_frame, startup_path,
+    load_scope, read_frame, startup_path, strict_json,
 )
 from .read_core import AccessError
 
@@ -17,6 +18,7 @@ class BoundedInput:
         self.binary = binary
         self.run_sync = run_sync
         self.count = 0
+        self.request_ids = set()
 
     def __aiter__(self):
         return self
@@ -28,7 +30,7 @@ class BoundedInput:
         self.count += 1
         if self.count > MAX_MESSAGES:
             raise AccessError("LIMIT")
-        return check_mcp_frame(raw)
+        return check_mcp_frame(raw, self.request_ids)
 
 
 class BoundedOutput:
@@ -41,6 +43,25 @@ class BoundedOutput:
         if (len(raw) > MAX_WIRE_RESPONSE or not raw.endswith(b"\n")
                 or raw.count(b"\n") != 1):
             raise AccessError("LIMIT")
+        message = strict_json(raw, MAX_WIRE_RESPONSE)
+        if "error" in message:
+            # The SDK legacy dispatcher can serialize str(exception).
+            # Preserve correlation and standard codes, never raw diagnostics.
+            error = message["error"]
+            if type(error) is not dict or type(error.get("code")) is not int:
+                raise AccessError("INVALID")
+            code = error["code"]
+            public = {-32700: "Parse error", -32600: "Invalid request",
+                      -32601: "Method not found", -32602: "Invalid params"}
+            if code not in public:
+                code = -32603
+            safe = {"jsonrpc":"2.0", "error":{"code":code,
+                    "message":public.get(code, "Internal error")}}
+            if "id" in message:
+                safe["id"] = message["id"]
+            raw = json.dumps(safe, ensure_ascii=True, separators=(",",":")).encode()+b"\n"
+            if len(raw) > MAX_WIRE_RESPONSE:
+                raise AccessError("LIMIT")
         written = await self.run_sync(self.binary.write, raw)
         if written != len(raw):
             raise AccessError("UNAVAILABLE")
