@@ -1,4 +1,4 @@
-name: G1 synthetic qualification a96eb80
+name: G1 synthetic qualification 62a6271
 on:
   push:
     branches:
@@ -23,10 +23,10 @@ jobs:
           mkdir -m 700 "$work/home"
           env -i PATH=/usr/bin:/bin HOME="$work/home" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git init "$work/source"
           cd "$work/source"
-          env -i PATH=/usr/bin:/bin HOME="$work/home" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git fetch --depth=1 https://github.com/efremov-aleksei-96/keelaryn-access.git a96eb80cfbe3c455f37da77eb455c5c9ee1b54bb
+          env -i PATH=/usr/bin:/bin HOME="$work/home" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git fetch --depth=1 https://github.com/efremov-aleksei-96/keelaryn-access.git 62a627124e88ac8baf89659c9fb140e01ec36c78
           env -i PATH=/usr/bin:/bin HOME="$work/home" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 git -c core.hooksPath=/dev/null checkout --detach FETCH_HEAD
-          test "$(git rev-parse HEAD)" = a96eb80cfbe3c455f37da77eb455c5c9ee1b54bb
-          test "$(git rev-parse HEAD^{tree})" = a9d028a45e3544f8a06e3ad4d4ec3f77ebbd4b0b
+          test "$(git rev-parse HEAD)" = 62a627124e88ac8baf89659c9fb140e01ec36c78
+          test "$(git rev-parse HEAD^{tree})" = 963cd63d16c16be62d7f29432b3ded7636a25483
           echo '323c95f7966f506ba7e3add3ec6436a827b91d4d009409e63cf0fec0b7bcd41d  requirements-g1-linux-cp312-x86_64.txt' | sha256sum -c -
           test -z "$(git status --porcelain --untracked-files=all)"
           printf 'G1_SOURCE=%s\n' "$work/source" >> "$GITHUB_ENV"
@@ -40,9 +40,9 @@ jobs:
           test ! -e .venv
           test ! -e .wheelhouse
           env -i PATH=/usr/bin:/bin HOME="$G1_HOME" LANG=C.UTF-8 /usr/bin/python3.12 -m venv .venv
-          env -i PATH=/usr/bin:/bin HOME="$G1_HOME" LANG=C.UTF-8 PIP_CONFIG_FILE=/dev/null .venv/bin/python -m pip --isolated --disable-pip-version-check --no-cache-dir download --require-hashes --only-binary=:all: --index-url https://pypi.org/simple -d .wheelhouse -r requirements-g1-linux-cp312-x86_64.txt
-          env -i PATH=/usr/bin:/bin HOME="$G1_HOME" LANG=C.UTF-8 PIP_CONFIG_FILE=/dev/null .venv/bin/python -m pip --isolated --disable-pip-version-check --no-cache-dir install --no-index --find-links .wheelhouse --no-compile --require-hashes --only-binary=:all: -r requirements-g1-linux-cp312-x86_64.txt
-          env -i PATH=/usr/bin:/bin HOME="$G1_HOME" LANG=C.UTF-8 .venv/bin/python -I -m pip check
+          env -i PATH=/usr/bin:/bin HOME="$G1_HOME" LANG=C.UTF-8 PIP_CONFIG_FILE=/dev/null .venv/bin/python -B -m pip --isolated --disable-pip-version-check --no-cache-dir download --require-hashes --only-binary=:all: --index-url https://pypi.org/simple -d .wheelhouse -r requirements-g1-linux-cp312-x86_64.txt
+          env -i PATH=/usr/bin:/bin HOME="$G1_HOME" LANG=C.UTF-8 PIP_CONFIG_FILE=/dev/null .venv/bin/python -B -m pip --isolated --disable-pip-version-check --no-cache-dir install --no-index --find-links .wheelhouse --no-compile --require-hashes --only-binary=:all: -r requirements-g1-linux-cp312-x86_64.txt
+          env -i PATH=/usr/bin:/bin HOME="$G1_HOME" LANG=C.UTF-8 .venv/bin/python -I -B -m pip check
       - name: Diagnose exact installed payload without executing SDK
         shell: bash
         run: |
@@ -70,5 +70,5 @@ jobs:
         run: |
           set -euo pipefail
           cd "$G1_SOURCE"
-          test "$(git rev-parse HEAD)" = a96eb80cfbe3c455f37da77eb455c5c9ee1b54bb
+          test "$(git rev-parse HEAD)" = 62a627124e88ac8baf89659c9fb140e01ec36c78
           env -i PATH=/usr/bin:/bin HOME="$G1_HOME" LANG=C.UTF-8 GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" PYTHONNOUSERSITE=1 .venv/bin/python -B tests/qualify_disposable.py --disposable
