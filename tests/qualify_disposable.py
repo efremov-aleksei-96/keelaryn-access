@@ -522,9 +522,9 @@ def require_full_suite(result, expected):
 def run_full_suite():
     suite=unittest.defaultTestLoader.discover(str(REPO/"tests"))
     result=unittest.TextTestRunner(verbosity=2).run(suite)
-    # Explicit inventory: G1's 41 + G2's 25 + 2 qualification controls.
-    require_full_suite(result,68)
-    print("G2_FULL_REGRESSION_PASS 68/68")
+    # Explicit inventory: G1's 41 + G2's 25 + 3 qualification controls.
+    require_full_suite(result,69)
+    print("G2_FULL_REGRESSION_PASS 69/69")
 
 
 def main():

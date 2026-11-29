@@ -143,3 +143,16 @@ class QualificationControls(unittest.TestCase):
                     b"45000 45001 640 1 0 10",b"malformed"):
             with self.assertRaises(RuntimeError):
                 document_metadata(bad)
+
+    def test_g2_account_identity_rejects_existing_role_mismatch(self):
+        from qualify_write import account_identity
+        user=b"agw0123456789abcdef:x:45000:45001::/nonexistent:/usr/sbin/nologin\n"
+        group=b"agg0123456789abcdef:x:45001:\n"
+        account_identity(user,"passwd","agw0123456789abcdef",45000,45001)
+        account_identity(group,"group","agg0123456789abcdef",45001,45001)
+        for bad in (user.replace(b"45000",b"0"),user.replace(b"45001",b"0"),
+                    user.replace(b"/usr/sbin/nologin",b"/bin/sh"),user.replace(b"/nonexistent",b"/home/test")):
+            with self.assertRaises(RuntimeError):
+                account_identity(bad,"passwd","agw0123456789abcdef",45000,45001)
+        with self.assertRaises(RuntimeError):
+            account_identity(group.rstrip()+b"member","group","agg0123456789abcdef",45001,45001)

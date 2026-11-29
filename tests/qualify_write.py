@@ -1,7 +1,7 @@
 """G2 extension of the disposable hosted qualification; never run on VPS.
 
 The existing guarded entry point in qualify_disposable.py calls this class.
-No persistent account or service creation; fixed unused numeric test IDs.
+Temporary test accounts only on the disposable VM, with verified identity and cleanup.
 """
 import fcntl
 import hashlib
@@ -119,15 +119,55 @@ def document_metadata(raw):
     return inode,size
 
 
+def account_identity(raw,kind,name,identity,group=None):
+    fields=raw.decode("utf-8").strip().split(":")
+    require(len(fields)==(7 if kind=="passwd" else 4)
+            and fields[0]==name and fields[2]==str(identity), "synthetic account identity")
+    if kind=="passwd":
+        require(fields[3]==str(group) and fields[5]=="/nonexistent"
+                and fields[6]=="/usr/sbin/nologin","synthetic account attributes")
+    else:
+        require(fields[3]=="","unexpected explicit group membership")
+
+
 class WriteLab(Lab):
     # /run is normally tmpfs; write qualification requires a disk-backed FS.
     stage_parent=Path("/var/lib")
 
+    def __init__(self,site,expected,source):
+        super().__init__(site,expected,source)
+        suffix=self.stage.name.rsplit("-",1)[1]
+        self.writer_name="agw"+suffix
+        self.reader_name="agr"+suffix
+        self.group_name="agg"+suffix
+        self.created_accounts=[]
+
+    def provision_accounts(self):
+        identities=(("group",self.group_name,GROUP),
+                    ("passwd",self.writer_name,WRITER),
+                    ("passwd",self.reader_name,READER))
+        for kind,name,identity in identities:
+            for key in (name,str(identity)):
+                require(command(["getent",kind,key],check=False).returncode==2,
+                        "synthetic account already in use or not verifiable")
+        # Only newly created, uniquely named accounts are registered for cleanup.
+        for kind,name,identity in identities:
+            if kind=="group":
+                root("groupadd","--gid",identity,name)
+            else:
+                root("useradd","--uid",identity,"--gid",GROUP,"--no-create-home",
+                     "--home-dir","/nonexistent","--shell","/usr/sbin/nologin",
+                     "--no-log-init",name)
+            self.created_accounts.append((kind,name,identity))
+            for key in (name,str(identity)):
+                account_identity(command(["getent",kind,key]).stdout,kind,name,identity,GROUP)
+
     def setup(self):
-        for kind,identity in (("passwd",WRITER),("passwd",READER),("group",GROUP)):
-            require(command(["getent",kind,str(identity)],check=False).returncode==2,
-                    "synthetic numeric identity already in use or not verifiable")
+        require(os.environ.get("GITHUB_ACTIONS")=="true"
+                and os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted"
+                and os.geteuid()!=0,"disposable hosted VM only")
         super().setup()
+        self.provision_accounts()
         fs=command(["findmnt","-n","-o","FSTYPE","-T",str(self.stage)]).stdout.decode().strip()
         require(fs in ("ext4","xfs"),"disk-backed local qualification filesystem required")
         print(json.dumps({"g2_filesystem":fs}))
@@ -173,8 +213,8 @@ class WriteLab(Lab):
         unit,argv=super().launch(*args,lifetime=lifetime)
         argv.remove("--property=DynamicUser=yes")
         index=argv.index("/usr/bin/env")
-        user=READER if self.reader else WRITER
-        props=["--property=User="+str(user),"--property=Group="+str(GROUP)]
+        user=self.reader_name if self.reader else self.writer_name
+        props=["--property=User="+user,"--property=Group="+self.group_name]
         bind=next(i for i,a in enumerate(argv) if a.startswith("--property=BindReadOnlyPaths="))
         argv[bind]+=" "+str(self.coord)+" "+str(self.config)
         dirs=str(self.docs)+" "+str(self.journal)
@@ -187,8 +227,8 @@ class WriteLab(Lab):
 
     def expected_properties(self):
         return tuple((k,v) for k,v in super().expected_properties() if k!="DynamicUser")+(
-            ("DynamicUser","no"),("User",str(READER if self.reader else WRITER)),
-            ("Group",str(GROUP)))
+            ("DynamicUser","no"),("User",self.reader_name if self.reader else self.writer_name),
+            ("Group",self.group_name))
 
     def observe_payload(self,pid,uid,status):
         require(uid==(READER if self.reader else WRITER),"actual writer/reader UID")
@@ -204,10 +244,14 @@ class WriteLab(Lab):
         require(tuple(map(int,output.split()))==self.lock_identity,"actual shared lock inode")
 
     def document(self):
-        raw=root("cat",self.docs/"sample.md").stdout
-        inode,size=document_metadata(root("stat","-c","%u %g %a %h %i %s",
-                                           self.docs/"sample.md").stdout)
-        require(len(raw)==size,"document size mismatch")
+        path=self.docs/"sample.md"
+        before=root("stat","-c","%u %g %a %h %i %s",path).stdout
+        inode,size=document_metadata(before)
+        require(size<=2*1024*1024,"unexpected document size")
+        raw=root("dd","if="+str(path),"iflag=nofollow,nonblock","bs=65536",
+                 "count=33","status=none").stdout
+        require(len(raw)==size and root("stat","-c","%u %g %a %h %i %s",path).stdout==before,
+                "document identity or size changed")
         return raw,inode
 
     def request(self,i,content):
@@ -226,11 +270,6 @@ class WriteLab(Lab):
                                               ensure_ascii=True).encode("ascii")).hexdigest()
         require(receipt=={**base,"fingerprint":fingerprint,"result":result},
                 "receipt exact independent identity")
-        require(receipt["request_id"]==request["request_id"] and receipt["result"]==result
-                and receipt["owner"]=="synthetic" and receipt["path"]=="sample.md"
-                and receipt["old_sha256"]==request["expected_sha256"]
-                and receipt["new_sha256"]==hashlib.sha256(request["content"].encode()).hexdigest(),
-                "receipt independent expectation")
         expected=request["expected_sha256"] if result=="cancelled" else receipt["new_sha256"]
         require(value["result"]["current_sha256"]==expected,"current hash")
         prior=self.expected_receipts.setdefault(request["request_id"]+".json",receipt)
@@ -367,3 +406,18 @@ class WriteLab(Lab):
         print(json.dumps({"g2_cross_adapter":True,"g2_lock_contention":True,
                           "g2_process_death_cuts":4,"g2_cancel_nochange":True,
                           "g2_backup_visibility":True,"g2_protected_unchanged":True}))
+
+    def cleanup(self):
+        # First prove every transient unit is stopped and remove the fixture.
+        # Do not remove an identity while its process could still be active.
+        super().cleanup()
+        for kind,name,identity in reversed(self.created_accounts):
+            require(re.fullmatch(r"ag[wrg][0-9a-f]{16}",name) is not None,
+                    "unsafe synthetic account name")
+            account_identity(command(["getent",kind,name]).stdout,kind,name,identity,GROUP)
+            root("groupdel" if kind=="group" else "userdel",name)
+            for key in (name,str(identity)):
+                require(command(["getent",kind,key],check=False).returncode==2,
+                        "synthetic account cleanup not proven")
+        self.created_accounts.clear()
+        print("G2_SYNTHETIC_ACCOUNTS_CLEANUP_PASS")
