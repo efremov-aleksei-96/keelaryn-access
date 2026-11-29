@@ -1,4 +1,4 @@
-"""Trusted configuration, bounded JSON and a shared read-only dispatcher."""
+"""Trusted configuration, bounded JSON and a shared synthetic dispatcher."""
 import json
 import math
 import os

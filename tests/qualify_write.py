@@ -208,6 +208,14 @@ class WriteLab(Lab):
     def receipt(self,value,request,result):
         require(value["ok"] is True,"write unexpectedly denied")
         receipt=value["result"]["receipt"]
+        base={"schema":"keelaryn-access.transaction.v1","generation":GEN,
+              "request_id":request["request_id"],"owner":"synthetic","path":"sample.md",
+              "action":"replace","old_sha256":request["expected_sha256"],
+              "new_sha256":hashlib.sha256(request["content"].encode()).hexdigest()}
+        fingerprint=hashlib.sha256(json.dumps(base,sort_keys=True,separators=(",",":"),
+                                              ensure_ascii=True).encode("ascii")).hexdigest()
+        require(receipt=={**base,"fingerprint":fingerprint,"result":result},
+                "receipt exact independent identity")
         require(receipt["request_id"]==request["request_id"] and receipt["result"]==result
                 and receipt["owner"]=="synthetic" and receipt["path"]=="sample.md"
                 and receipt["old_sha256"]==request["expected_sha256"]
@@ -215,6 +223,8 @@ class WriteLab(Lab):
                 "receipt independent expectation")
         expected=request["expected_sha256"] if result=="cancelled" else receipt["new_sha256"]
         require(value["result"]["current_sha256"]==expected,"current hash")
+        prior=self.expected_receipts.setdefault(request["request_id"]+".json",receipt)
+        require(prior==receipt,"receipt changed")
         return receipt
 
     def probe(self,reader=False):
@@ -255,6 +265,7 @@ class WriteLab(Lab):
                         "action":action})
 
     def qualify(self):
+        self.expected_receipts={}
         self.probe()
         first=self.request(1,"CLI synthetic\n")
         a=self.cli("replace_document",first)
@@ -330,7 +341,8 @@ class WriteLab(Lab):
         require(backup["document"]==before[0].decode() and
                 backup["generation"]=={"schema":"keelaryn-access.generation.v1","generation":GEN}
                 and backup["pending"] is False
-                and set(backup["receipts"])=={format(i,"032x")+".json" for i in (1,2,4,5,6,7,8,9)},
+                and set(self.expected_receipts)=={format(i,"032x")+".json" for i in (1,2,4,5,6,7,8,9)}
+                and backup["receipts"]==self.expected_receipts,
                 "independent backup visibility")
         require(backup["receipts"][cancelled["request_id"]+".json"]["result"]=="cancelled",
                 "backup cancellation receipt")

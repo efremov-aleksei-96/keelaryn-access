@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from keelaryn_access.read_core import AccessError, Scope
 from keelaryn_access.write_core import (
-    WriteScope, Journal, GEN_SCHEMA, encoded, request, digest,
+    WriteScope, Journal, GEN_SCHEMA, encoded, request, digest, opened,
     DATA_TMP, PENDING_TMP, RECEIPT_TMP,
 )
 
@@ -247,3 +247,29 @@ class SyntheticWrite(unittest.TestCase):
         self.assertTrue((self.journal/"pending.json").exists())
         self.assertEqual(self.open_journal().recover(self.gen,self.rid,tx["fingerprint"],"finish")["receipt"]["result"],"committed")
         self.assertFalse((self.receipts/RECEIPT_TMP).exists())
+
+    def test_missing_lock_and_journal_fail_closed(self):
+        from contextlib import contextmanager
+        @contextmanager
+        def missing(_):
+            raise FileNotFoundError("synthetic")
+            yield
+        with patch("keelaryn_access.write_core.locked",missing):
+            with self.assertRaisesRegex(AccessError,"^LOCKED$"):
+                with opened(self.scope):
+                    self.fail("unexpected opened journal")
+        @contextmanager
+        def busy(_):
+            raise AccessError("BUSY")
+            yield
+        with patch("keelaryn_access.write_core.locked",busy):
+            with self.assertRaisesRegex(AccessError,"^BUSY$"):
+                with opened(self.scope):
+                    self.fail("unexpected opened journal")
+
+    def test_journal_missing_before_write_never_recreates(self):
+        (self.journal/"generation.json").unlink()
+        with self.assertRaisesRegex(AccessError,"^LOCKED$"):
+            self.open_journal()
+        self.assertFalse((self.journal/"generation.json").exists())
+        self.assertEqual(self.file.read_bytes(),b"old")

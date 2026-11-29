@@ -4,7 +4,7 @@ Minimal independent Linux file-access layer for people and AI.
 
 ## G1 implementation candidate — synthetic only
 
-G0 approved. G1 candidate; not a release, service installer or production-qualified system. G2–G4 locked. No write operations, HTTP/SSE, OAuth or network transport. Do not point at real data.
+G0 approved. G1 was qualified on its separate exact revision; this branch is a G2 synthetic development candidate, not a release or production-qualified system. G3–G4 locked. No HTTP/SSE, OAuth or network transport. Do not point at real data.
 
 Core and CLI are Python 3.12+ stdlib only; Linux procfs required. MCP uses official SDK 2.3.0 and the exact target-specific wheel lock. SDK-required HTTP/crypto dependencies are not enabled as Access functions.
 
@@ -32,7 +32,7 @@ MCP: launch under the same trusted operator config using the locked disposable v
 PYTHONPATH=src .venv/bin/python -B -m keelaryn_access.mcp_stdio --config /tmp/synthetic-config.json
 ```
 
-Both adapters expose only list_documents, read_document and search_documents and use the same dispatch and result envelope. MCP wraps the result as one TextContent with isError on failure. SDK owns protocol dispatch. Raw newline frames <=16 KiB before decoding; duplicate keys, invalid UTF-8, invalid/oversize/incomplete frames fail closed. Well-framed unknown protocol methods are handled by SDK. Limit 256 frames per MCP process; restart session after exhaustion. Reused request IDs (including integer-equivalent strings) are rejected. SDK protocol error responses retain correlation but use fixed public diagnostics. Wire response <=128 KiB; result JSON <=96 KiB; config <=16 KiB. File <=2 MiB; page 4..12288 bytes; continuations require exact prior SHA-256. <=40 configured files; search reads <=4 MiB, literal query <=256 characters. No silent partial search. No global atomic snapshot. OS-enforced memory/time/network limits are necessary for stalled pipes/filesystems.
+With read-only configuration both adapters expose only list_documents, read_document and search_documents. G2 adds opt-in synthetic replacement and uses the same dispatch and result envelope. MCP wraps the result as one TextContent with isError on failure. SDK owns protocol dispatch. Raw newline frames <=16 KiB before decoding; duplicate keys, invalid UTF-8, invalid/oversize/incomplete frames fail closed. Well-framed unknown protocol methods are handled by SDK. Limit 256 frames per MCP process; restart session after exhaustion. Reused request IDs (including integer-equivalent strings) are rejected. SDK protocol error responses retain correlation but use fixed public diagnostics. Wire response <=128 KiB; result JSON <=96 KiB; config <=16 KiB. File <=2 MiB; page 4..12288 bytes; continuations require exact prior SHA-256. <=40 configured files; search reads <=4 MiB, literal query <=256 characters. No silent partial search. No global atomic snapshot. OS-enforced memory/time/network limits are necessary for stalled pipes/filesystems.
 
 ## Reproduction
 
@@ -43,6 +43,7 @@ PYTHONPATH=src python3 -B -m unittest discover -s tests -p test_read_core.py -v
 PYTHONPATH=src python3 -B -m unittest discover -s tests -p test_interface.py -v
 PYTHONPATH=src python3 -B -m unittest discover -s tests -p test_stream_bounds.py -v
 PYTHONPATH=src python3 -B -m unittest discover -s tests -p test_qualification_controls.py -v
+PYTHONPATH=src python3 -B -m unittest discover -s tests -p test_write_core.py -v
 ```
 
 Main qualification only after static admission, in disposable Linux x86_64 CPython 3.12 (glibc >=2.34), using approved environment bootstrap:
@@ -62,7 +63,7 @@ Do not install third-party packages on the operational host. Source execution on
 
 Before G1 PASS, qualify both adapters using the same fixed launcher on a disposable Linux VM with root-owned synthetic data/config bound read-only outside hidden home, non-root UID, empty capabilities, NoNewPrivileges=yes, ProtectHome=yes, ProtectSystem=strict, PrivateTmp/PrivateDevices/PrivateNetwork=yes, AF_UNIX-only sockets, bounded memory/tasks/lifetime and clean environment. Independently observe actual UID/capabilities/NoNewPrivs, read-only mount, failed data write and read of separate protected fixture, failed AF_INET/AF_INET6 creation, process timeout/cleanup and unchanged data. Compare actual CLI and MCP results and errors. No production data, credentials, persistent unit or B2 changes. The candidate launcher and independent qualification harness are in tests/qualify_disposable.py. It refuses non-hosted or non-explicit execution and uses only uniquely named temporary fixture directories and transient units on a disposable GitHub-hosted VM. Do not run it on the operational host. No main qualification has been executed.
 
-After clean installation and static admission, run the main qualification on the disposable hosted runner. The harness verifies installed/source identity, requires all 63 regression tests to run successfully with no skips or expected failures, rechecks identity, then runs the isolation checks:
+After clean installation and static admission, run the main qualification on the disposable hosted runner. The harness verifies installed/source identity, requires all 65 regression tests to run successfully with no skips or expected failures, rechecks identity, then runs the isolation checks:
 
 ```sh
 PYTHONPATH=src .venv/bin/python -B tests/qualify_disposable.py --disposable
@@ -80,6 +81,8 @@ The separate G2 branch adds a provisional single-owner flat, dedicated write sco
 
 The write data and journal roots are distinct same-filesystem children of one root-owned non-writable parent, pinned by descriptor. Fault diagnostics cover publication cuts, ENOSPC staging, stale generations, conflicts, capacity and orphan refusal. An orphan before durable intent is deliberately a manual LOCKED case, not automatically deleted. The journal cannot detect deletion of a single old receipt by a trusted administrator without independent restore evidence; G3 owns restore fencing and backup reconciliation. The provisional G2 test inventory must not be passed through the G1-only 41-test admission gate unchanged.
 
-The G2 branch extends the existing disposable qualification entry point (no new workflow). The planned complete suite is 63 tests (41 G1 + 20 G2 + 2 qualification controls); the harness first repeats G1 read-only isolation, then uses a fixed unused numeric UID/GID and a distinct backup-reader UID in transient units. It checks exact process privileges and common lock inode, CLI/MCP write equivalence, real process death at four publication boundaries, explicit cancel/no-change, protected scope, and independent backup visibility. Run only after static admission on a genuine disposable hosted Linux VM. These planned system checks have not been run. Process death is not a physical power-loss test; simulated ENOSPC is not a full-device durability guarantee.
+The G2 branch extends the existing disposable qualification entry point (no new workflow). The planned complete suite is 65 tests (41 G1 + 22 G2 + 2 qualification controls); the harness first repeats G1 read-only isolation, then uses a fixed unused numeric UID/GID and a distinct backup-reader UID in transient units. It checks exact process privileges and common lock inode, CLI/MCP write equivalence, real process death at four publication boundaries, explicit cancel/no-change, protected scope, and independent backup visibility. Run only after static admission on a genuine disposable hosted Linux VM. These planned system checks have not been run. Process death is not a physical power-loss test; simulated ENOSPC is not a full-device durability guarantee.
 
 G2 qualification requires ext4/xfs under a uniquely created directory on the disposable VM, not tmpfs. The controller reads closed test metadata through its existing narrowly scoped synthetic sudo path; the distinct unprivileged Backup reader must independently read document, generation and all receipts and be unable to write them. No production filesystem test or power-loss claim.
+
+Missing/unsafe lock or journal before admission of a transaction is LOCKED; contention is BUSY. Once admitted, an I/O failure is reconciled through status/recovery before retry. A successful independent backup-reader check compares every terminal receipt to independently computed expectations.

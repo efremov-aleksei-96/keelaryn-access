@@ -4,7 +4,7 @@ Only synthetic fixtures. Trusted operator provisions directories, generation
 and the stable external lock. No initialization, restore, or production entry
 point. G1 descriptor primitives are reused without changing the read core.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass
 import fcntl
 import hashlib
@@ -407,23 +407,27 @@ class Journal:
 
 @contextmanager
 def opened(scope):
-    with locked(scope), _absolute_directory(os.path.dirname(scope.read.root),0) as parent:
-        st=os.fstat(parent)
-        require(st.st_uid==0 and not st.st_mode & 0o022)
-        # Both mutable roots are children of one root-owned, non-writable parent.
-        docs=os.open(os.path.basename(scope.read.root),DIR,dir_fd=parent)
+    with ExitStack() as stack:
         try:
-            journal=os.open(os.path.basename(scope.journal),DIR,dir_fd=parent)
-            try:
-                receipts=os.open("receipts",DIR,dir_fd=journal)
-                try:
-                    yield Journal(scope,docs,journal,receipts)
-                finally:
-                    os.close(receipts)
-            finally:
-                os.close(journal)
-        finally:
-            os.close(docs)
+            stack.enter_context(locked(scope))
+            parent=stack.enter_context(_absolute_directory(os.path.dirname(scope.read.root),0))
+            st=os.fstat(parent)
+            require(st.st_uid==0 and not st.st_mode & 0o022)
+            # Both mutable roots are children of a protected, pinned parent.
+            def directory(name,fd):
+                child=os.open(name,DIR,dir_fd=fd)
+                stack.callback(os.close,child)
+                return child
+            docs=directory(os.path.basename(scope.read.root),parent)
+            journal=directory(os.path.basename(scope.journal),parent)
+            receipts=directory("receipts",journal)
+            state=Journal(scope,docs,journal,receipts)
+        except (OSError,AccessError) as exc:
+            if isinstance(exc,AccessError) and str(exc)=="BUSY":
+                raise
+            raise AccessError("LOCKED") from None
+        # Only errors after this boundary may have an unknown write outcome.
+        yield state
 
 
 def replace_document(scope,generation,request_id,owner,path,expected_sha256,content):
