@@ -62,7 +62,7 @@ Do not install third-party packages on the operational host. Source execution on
 
 Before G1 PASS, qualify both adapters using the same fixed launcher on a disposable Linux VM with root-owned synthetic data/config bound read-only outside hidden home, non-root UID, empty capabilities, NoNewPrivileges=yes, ProtectHome=yes, ProtectSystem=strict, PrivateTmp/PrivateDevices/PrivateNetwork=yes, AF_UNIX-only sockets, bounded memory/tasks/lifetime and clean environment. Independently observe actual UID/capabilities/NoNewPrivs, read-only mount, failed data write and read of separate protected fixture, failed AF_INET/AF_INET6 creation, process timeout/cleanup and unchanged data. Compare actual CLI and MCP results and errors. No production data, credentials, persistent unit or B2 changes. The candidate launcher and independent qualification harness are in tests/qualify_disposable.py. It refuses non-hosted or non-explicit execution and uses only uniquely named temporary fixture directories and transient units on a disposable GitHub-hosted VM. Do not run it on the operational host. No main qualification has been executed.
 
-After clean installation and static admission, run the main qualification on the disposable hosted runner. The harness verifies installed/source identity, requires the entire regression suite to succeed, rechecks identity, then runs the isolation checks:
+After clean installation and static admission, run the main qualification on the disposable hosted runner. The harness verifies installed/source identity, requires all 41 regression tests to run successfully with no skips or expected failures, rechecks identity, then runs the isolation checks:
 
 ```sh
 PYTHONPATH=src .venv/bin/python -B tests/qualify_disposable.py --disposable

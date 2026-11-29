@@ -21,6 +21,7 @@ import sysconfig
 import tempfile
 import time
 import uuid
+import unittest
 import zipfile
 
 REPO = Path(__file__).resolve().parents[1]
@@ -502,6 +503,20 @@ class Lab:
             require(not self.stage.exists(),"fixture cleanup not proven")
 
 
+def require_full_suite(result, expected):
+    require(result.testsRun==expected and result.wasSuccessful()
+            and not result.skipped and not result.expectedFailures
+            and not result.unexpectedSuccesses, "incomplete or failed regression suite")
+
+
+def run_full_suite():
+    suite=unittest.defaultTestLoader.discover(str(REPO/"tests"))
+    result=unittest.TextTestRunner(verbosity=2).run(suite)
+    # Explicit inventory: 11 core + 12 interface + 6 stream + 7 controls + 5 wire.
+    require_full_suite(result,41)
+    print("G1_FULL_REGRESSION_PASS 41/41")
+
+
 def main():
     require(sys.argv[1:]==["--disposable"] and
             os.environ.get("GITHUB_ACTIONS")=="true" and
@@ -523,7 +538,9 @@ def main():
                       "python":platform.python_version(),"libc":platform.libc_ver()}))
     # The full suite must succeed after verifying the installed bytes.
     env={**ENV,"PYTHONPATH":str(REPO/"src"),"PYTHONNOUSERSITE":"1"}
-    subprocess.run([sys.executable,"-B","-m","unittest","discover","-s","tests","-v"],
+    subprocess.run([sys.executable,"-B","-c",
+                    "import sys;sys.path.insert(0,'tests');"
+                    "from qualify_disposable import run_full_suite;run_full_suite()"],
                    cwd=REPO,env=env,timeout=180,check=True)
     site_after,expected_after=locked_site()
     require(site_after==site and expected_after==expected,"runtime dependency drift")

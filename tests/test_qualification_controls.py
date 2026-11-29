@@ -2,11 +2,13 @@
 import hashlib
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 import zipfile
 
 from qualify_disposable import (verify_source, readonly_mounts, no_stage_mounts,
-                                wheel_manifest, verify_payload, process_identity)
+                                wheel_manifest, verify_payload, process_identity,
+                                require_full_suite)
 
 
 class QualificationControls(unittest.TestCase):
@@ -113,3 +115,14 @@ class QualificationControls(unittest.TestCase):
                     raw.replace(b"/usr/bin:/bin",b"/synthetic")):
             with self.assertRaises(RuntimeError):
                 process_identity(status,bad,env,1000)
+
+    def test_regression_gate_rejects_skips_and_incomplete_results(self):
+        def result(**changes):
+            return SimpleNamespace(**({"testsRun":41,"wasSuccessful":lambda:True,
+                 "skipped":[],"expectedFailures":[],"unexpectedSuccesses":[]} | changes))
+        require_full_suite(result(),41)
+        for bad in (result(testsRun=0),result(testsRun=40),result(skipped=[1]),
+                    result(expectedFailures=[1]),result(unexpectedSuccesses=[1]),
+                    result(wasSuccessful=lambda:False)):
+            with self.assertRaises(RuntimeError):
+                require_full_suite(bad,41)
