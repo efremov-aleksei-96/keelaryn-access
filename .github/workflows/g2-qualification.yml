@@ -1,4 +1,4 @@
-name: G2 synthetic qualification 8d9920d
+name: G2 synthetic qualification d9e6c34
 on:
   push:
     branches:
@@ -23,10 +23,10 @@ jobs:
           mkdir -m 700 "$work/home"
           env -i PATH=/usr/bin:/bin HOME="$work/home" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git init "$work/source"
           cd "$work/source"
-          env -i PATH=/usr/bin:/bin HOME="$work/home" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git fetch --depth=1 https://github.com/efremov-aleksei-96/keelaryn-access.git 8d9920dd8266cc8e6f9e4441ddaea38374513f3e
+          env -i PATH=/usr/bin:/bin HOME="$work/home" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git fetch --depth=1 https://github.com/efremov-aleksei-96/keelaryn-access.git d9e6c34b56224d3664b12865c81ee56f5ca70334
           env -i PATH=/usr/bin:/bin HOME="$work/home" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 git -c core.hooksPath=/dev/null checkout --detach FETCH_HEAD
-          test "$(git rev-parse HEAD)" = 8d9920dd8266cc8e6f9e4441ddaea38374513f3e
-          test "$(git rev-parse HEAD^{tree})" = 6d4a8921f03bf4e98050d5dc4e5f5ca5cd8e8b87
+          test "$(git rev-parse HEAD)" = d9e6c34b56224d3664b12865c81ee56f5ca70334
+          test "$(git rev-parse HEAD^{tree})" = 29af704d5a7f6a2105c66579389b660d297042ed
           echo '323c95f7966f506ba7e3add3ec6436a827b91d4d009409e63cf0fec0b7bcd41d  requirements-g1-linux-cp312-x86_64.txt' | sha256sum -c -
           test -z "$(git status --porcelain --untracked-files=all)"
           printf 'G2_SOURCE=%s\n' "$work/source" >> "$GITHUB_ENV"
@@ -70,5 +70,5 @@ jobs:
         run: |
           set -euo pipefail
           cd "$G2_SOURCE"
-          test "$(git rev-parse HEAD)" = 8d9920dd8266cc8e6f9e4441ddaea38374513f3e
+          test "$(git rev-parse HEAD)" = d9e6c34b56224d3664b12865c81ee56f5ca70334
           env -i PATH=/usr/bin:/bin HOME="$G2_HOME" LANG=C.UTF-8 GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" PYTHONNOUSERSITE=1 PYTHONPATH="$G2_SOURCE/src" .venv/bin/python -B tests/qualify_disposable.py --disposable
