@@ -2,43 +2,63 @@
 
 Minimal independent Linux file-access layer for people and AI.
 
-## G1 development checkpoint — core and CLI
+## G1 implementation candidate — synthetic only
 
-This branch adds a standard-library Python 3.12+ read-only core, trusted configuration, CLI and permanent
-synthetic regressions. It is not a release or a deployable service. G0 design
-approved; G1 remains incomplete. G2–G4 and production are locked.
+G0 approved. G1 candidate; not a release, service installer or production-qualified system. G2–G4 locked. No write operations, HTTP/SSE, OAuth or network transport. Do not point at real data.
 
-A trusted operator constructs an exact file Scope with expected UID, GID and
-modes. The core exposes list, SHA-bound UTF-8 paged read and bounded literal
-document search. It never enumerates unallowlisted names. Missing/invalid files
-or an exhausted search budget fail explicitly. Results are not an atomic
-multi-document snapshot. Linux procfs and descriptor-relative opens are
-required. A trusted local data owner/host is assumed; application validation
-does not provide OS isolation. Do not point this candidate at real data.
+Core and CLI are Python 3.12+ stdlib only; Linux procfs required. MCP uses official SDK 2.3.0 and the exact target-specific wheel lock. SDK-required HTTP/crypto dependencies are not enabled as Access functions.
 
-Reproducible local regression (non-root Linux, Python 3.12+, procfs available):
-```sh
-PYTHONPATH=src python3 -B -m unittest discover -s tests -v
+## Trusted configuration and interface
+
+Trusted operator supplies an absolute config path at startup. All ancestors are checked descriptor-relatively, without symlinks; config is regular, single-linked, root- or invoking-UID-owned, mode 0600/0640/0644. Same-UID config is for trusted synthetic local use, not OS separation. Root-owned read-only config is required for OS qualification.
+
+Example synthetic config shape (substitute actual disposable fixture path and IDs):
+
+```json
+{"schema":"keelaryn-access.read.v1","root":"/tmp/synthetic-docs","allow":["sample.md"],"uid":1000,"gid":1000,"dir_mode":"0700","file_mode":"0600"}
 ```
 
-All fixtures are generated in temporary directories. No additional runtime
-dependencies for this core. CLI and shared bounded JSON are present; the MCP adapter, installation and
-OS qualification are pending. No CI workflow, service or network transport. G1 still requires official MCP SDK and
-its exact dependency/license lock, CLI/MCP equivalence, OS read-only isolation,
-clean Linux installation and qualification on a pinned revision. No production
-access or release is implied.
+One exact allowlist; no wildcards or client-provided root/scope/config. Root/subdirectories/files must match expected UID/GID/modes. The data owner and privileged host are trusted. Application checks do not replace OS isolation.
+
+CLI: one newline JSON request, then EOF; one JSON result.
+
+```sh
+printf '%s\n' '{"tool":"list_documents","arguments":{}}' | PYTHONPATH=src python3 -B -m keelaryn_access.cli --config /tmp/synthetic-config.json
+```
+
+MCP: launch under the same trusted operator config using the locked disposable venv:
+
+```sh
+PYTHONPATH=src .venv/bin/python -B -m keelaryn_access.mcp_stdio --config /tmp/synthetic-config.json
+```
+
+Both adapters expose only list_documents, read_document and search_documents and use the same dispatch and result envelope. MCP wraps the result as one TextContent with isError on failure. SDK owns protocol dispatch. Raw newline frames <=16 KiB before decoding; duplicate keys, invalid UTF-8, invalid/oversize/incomplete frames fail closed. Well-framed unknown protocol methods are handled by SDK. Limit 256 frames per MCP process; restart session after exhaustion. Wire response <=128 KiB; result JSON <=96 KiB; config <=16 KiB. File <=2 MiB; page 4..12288 bytes; continuations require exact prior SHA-256. <=40 configured files; search reads <=4 MiB, literal query <=256 characters. No silent partial search. No global atomic snapshot. OS-enforced memory/time/network limits are necessary for stalled pipes/filesystems.
+
+## Reproduction
+
+Under non-root Linux, run fast stdlib diagnostics without SDK:
+
+```sh
+PYTHONPATH=src python3 -B -m unittest discover -s tests -p test_read_core.py -v
+PYTHONPATH=src python3 -B -m unittest discover -s tests -p test_interface.py -v
+PYTHONPATH=src python3 -B -m unittest discover -s tests -p test_stream_bounds.py -v
+```
+
+Main qualification only after static admission, in disposable Linux x86_64 CPython 3.12 (glibc >=2.34), using approved environment bootstrap:
+
+```sh
+python3.12 -m venv .venv
+.venv/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements-g1-linux-cp312-x86_64.txt
+.venv/bin/python -m pip check
+PYTHONPATH=src .venv/bin/python -B -m unittest discover -s tests -v
+```
+
+Do not install third-party packages on the operational host. Source execution only, no build-system dependencies. Wheel notices remain in installed dependencies. Verify installed versions and lock; changes require requalification. SDK runtime tests must not be skipped. Current wire tests target the 2025-11-25 handshake; real external transport and other protocol versions are not qualified.
+
+## OS isolation and qualification boundary
+
+Before G1 PASS, qualify both adapters using the same fixed launcher on a disposable Linux VM with root-owned synthetic data/config bound read-only outside hidden home, non-root UID, empty capabilities, NoNewPrivileges=yes, ProtectHome=yes, ProtectSystem=strict, PrivateTmp/PrivateDevices/PrivateNetwork=yes, AF_UNIX-only sockets, bounded memory/tasks/lifetime and clean environment. Independently observe actual UID/capabilities/NoNewPrivs, read-only mount, failed data write and read of separate protected fixture, failed AF_INET/AF_INET6 creation, process timeout/cleanup and unchanged data. Compare actual CLI and MCP results and errors. No production data, credentials, persistent unit or B2 changes. Exact launcher and independent OS qualification tests remain a required pending work item; no static G1 CLEAN or main qualification admission yet.
 
 ## Origin
 
-Design patterns reviewed from public Keelaryn source at
-[cbb90f5](https://github.com/efremov-aleksei-96/keelaryn/tree/cbb90f548598a177cb141baf690a91c1b6381781/mcp):
-`local_ro.py`, `file_scopes.py`, `owner_large.py`, `owner_cli.py`,
-`test_local_ro.py`, `test_system_ro.py`. New core implementation; no legacy
-scope registry, runtime configuration, write paths or benchmark tools copied.
-Original MIT notice retained in LICENSE.
-
-## CLI checkpoint
-
-Operator-selected absolute config file; exact schema and non-symlinked regular file. Same-UID config is for trusted synthetic local use only. Root-owned configuration and read-only OS isolation remain qualification requirements.
-
-Config keys: schema `keelaryn-access.read.v1`, root, allow, uid, gid, dir_mode (octal string), file_mode (octal string). CLI: `PYTHONPATH=src python3 -B -m keelaryn_access.cli --config /tmp/synthetic-config.json`. Send one newline-delimited JSON object with keys `tool` and `arguments`, then EOF. Only the three read operations; 16 KiB frame before JSON decode; duplicate keys and unknown fields rejected. Run `PYTHONPATH=src python3 -B -m unittest discover -s tests -v` under non-root Linux. No real data.
+Design patterns reviewed from public Keelaryn source at https://github.com/efremov-aleksei-96/keelaryn/tree/cbb90f548598a177cb141baf690a91c1b6381781/mcp (local_ro.py, file_scopes.py, owner_large.py, owner_cli.py, test_local_ro.py, test_system_ro.py). New implementation; no legacy configuration, scope registry, write paths or benchmark tools copied. Original MIT notice retained in LICENSE.
