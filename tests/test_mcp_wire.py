@@ -110,15 +110,16 @@ class MCPWire(Fixture):
         self.assertEqual({t["name"] for t in tools},
                          {"list_documents","read_document","search_documents"})
         self.assertEqual(len(tools), 3)
-        for name, args in (
-            ("list_documents", {}),
-            ("read_document", {"path":"sample.md","max_bytes":4}),
-            ("search_documents", {"query":"needle"}),
-            ("read_document", {"path":"hidden.md"}),
-            ("list_documents", {"root":str(self.root)}),
-            ("read_document", {"path":"sample.md","offset":True}),
+        for name, args, expected in (
+            ("list_documents", {}, True),
+            ("read_document", {"path":"sample.md","max_bytes":4}, True),
+            ("search_documents", {"query":"needle"}, True),
+            ("read_document", {"path":"hidden.md"}, False),
+            ("list_documents", {"root":str(self.root)}, False),
+            ("read_document", {"path":"sample.md","offset":True}, False),
         ):
             value = self.decode_tool(c.tool(name,args))
+            self.assertIs(value["ok"], expected)
             self.assertEqual(value, self.cli(name,args))
         expected = hashlib.sha256(self.sample.read_bytes()).hexdigest()
         value = self.decode_tool(c.tool("read_document", {"path":"sample.md"}))

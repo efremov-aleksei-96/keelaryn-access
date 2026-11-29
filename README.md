@@ -42,13 +42,16 @@ Under non-root Linux, run fast stdlib diagnostics without SDK:
 PYTHONPATH=src python3 -B -m unittest discover -s tests -p test_read_core.py -v
 PYTHONPATH=src python3 -B -m unittest discover -s tests -p test_interface.py -v
 PYTHONPATH=src python3 -B -m unittest discover -s tests -p test_stream_bounds.py -v
+PYTHONPATH=src python3 -B -m unittest discover -s tests -p test_qualification_controls.py -v
 ```
 
 Main qualification only after static admission, in disposable Linux x86_64 CPython 3.12 (glibc >=2.34), using approved environment bootstrap:
 
 ```sh
+git diff --exit-code HEAD --
+test -z "$(git status --porcelain --untracked-files=all -- src tests)"
 python3.12 -m venv .venv
-.venv/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements-g1-linux-cp312-x86_64.txt
+.venv/bin/python -m pip install --no-compile --require-hashes --only-binary=:all: -r requirements-g1-linux-cp312-x86_64.txt
 .venv/bin/python -m pip check
 PYTHONPATH=src .venv/bin/python -B -m unittest discover -s tests -v
 ```

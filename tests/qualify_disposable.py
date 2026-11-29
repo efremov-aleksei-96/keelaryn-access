@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import select
 import shutil
 import stat
 import subprocess
@@ -20,8 +21,6 @@ import sysconfig
 import tempfile
 import time
 import uuid
-
-from test_mcp_wire import WireClient
 
 REPO = Path(__file__).resolve().parents[1]
 LOCK = REPO / "requirements-g1-linux-cp312-x86_64.txt"
@@ -67,6 +66,56 @@ def tree_identity(path):
             identity.extend((st.st_size, hashlib.sha256(p.read_bytes()).hexdigest()))
         digest.update(json.dumps(identity, separators=(",", ":")).encode()+b"\n")
     return digest.hexdigest()
+
+
+def verify_source(repo, raw_tree):
+    fixed = {"README.md", "LICENSE", "pyproject.toml",
+             "requirements-g1-linux-cp312-x86_64.txt"}
+    expected = {}
+    for item in raw_tree.split(b"\0"):
+        if not item:
+            continue
+        meta, name = item.split(b"\t", 1)
+        mode, kind, digest = meta.decode("ascii").split()
+        path = name.decode("utf-8")
+        require(kind == "blob" and mode in ("100644", "100755")
+                and re.fullmatch(r"[a-f0-9]{40}", digest)
+                and (path in fixed or path.startswith(("src/", "tests/")))
+                and all(p not in ("", ".", "..") for p in path.split("/"))
+                and path not in expected, "invalid Git source tree")
+        expected[path] = digest
+    actual = set(fixed)
+    for folder in ("src", "tests"):
+        require((repo/folder).is_dir() and not (repo/folder).is_symlink(),
+                "missing source directory")
+        actual.update(str(p.relative_to(repo)) for p, st in regular_tree(repo/folder)
+                      if stat.S_ISREG(st.st_mode))
+    require(actual == set(expected), "untracked or missing source/test file")
+    for path, digest in expected.items():
+        target = repo/path
+        require(stat.S_ISREG(target.lstat().st_mode), "unsafe source type")
+        raw = target.read_bytes()
+        require(hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()
+                == digest, "source blob differs from Git")
+
+
+def readonly_mounts(raw, paths):
+    mounts = {}
+    for line in raw.splitlines():
+        parts = line.split()
+        require(len(parts) > 6 and "-" in parts, "invalid mountinfo")
+        mounts.setdefault(parts[4], []).append(parts[5].split(","))
+    require(all(len(mounts.get(str(p), [])) == 1 and "ro" in mounts[str(p)][0]
+                for p in paths), "missing or writable exact bind mount")
+
+
+def no_stage_mounts(raw, stage):
+    prefix = str(stage)+"/"
+    for line in raw.splitlines():
+        fields = line.split()
+        require(len(fields)>6 and "-" in fields, "invalid mountinfo")
+        require(fields[4] != str(stage) and not fields[4].startswith(prefix),
+                "mount remains under fixture")
 
 
 def locked_site():
@@ -149,6 +198,8 @@ class Lab:
         require(not self.stage.exists() and not self.stage.is_symlink(), "stage exists")
         root("install", "-d", "-o", "0", "-g", "0", "-m", "0755", "--", self.stage)
         self.owned = True
+        st = self.stage.lstat()
+        self.stage_identity = (st.st_dev, st.st_ino)
         root("install", "-d", "-o", "0", "-g", "0", "-m", "0755", "--",
              self.fixture, self.docs, self.private)
         root("install", "-d", "-o", os.geteuid(), "-g", os.getegid(), "-m", "0755",
@@ -178,7 +229,10 @@ class Lab:
 
     def show(self, unit, prop):
         result = root("systemctl", "show", "--property="+prop, "--value", unit, check=False)
-        return result.stdout.decode("utf-8", errors="strict").strip()
+        value = result.stdout.decode("utf-8", errors="strict").strip()
+        require(result.returncode == 0 or (prop == "LoadState" and value == "not-found"),
+                "unit observation failed")
+        return value
 
     def launch(self, *args, lifetime=45):
         unit = self.stage.name + "-" + str(len(self.units)+1) + ".service"
@@ -221,7 +275,14 @@ class Lab:
                                        ("PrivateDevices","yes"),("NoNewPrivileges","yes"),
                                        ("MemoryMax","268435456"),("TasksMax","32")):
                     require(self.show(unit,prop)==expected, "unit property "+prop)
-                print(json.dumps({"observed_nonroot_unit":unit,"uid":int(st["Uid"].split()[1])}))
+                readonly_mounts(root("cat", "/proc/"+pid+"/mountinfo").stdout.decode(),
+                                (self.fixture, self.stage/"src", self.stage/"deps"))
+                net = root("readlink", "/proc/"+pid+"/ns/net").stdout.decode().strip()
+                require(net and net != os.readlink("/proc/self/ns/net"), "payload network namespace")
+                require(self.show(unit,"MainPID")==pid and process.poll() is None,
+                        "payload identity drift")
+                print(json.dumps({"observed_nonroot_unit":unit,"uid":int(st["Uid"].split()[1]),
+                                  "readonly_mounts":True,"separate_network":True}))
                 return
             time.sleep(0.1)
         raise RuntimeError("no independently observed payload")
@@ -242,6 +303,7 @@ class Lab:
                     proc.kill()
 
     def qualify(self):
+        from test_mcp_wire import WireClient
         _, argv = self.launch("-c",PROBE,str(self.docs/"sample.md"),str(self.config),
                               str(self.private/"hidden.md"),str(self.stage/"src"),
                               str(self.stage/"deps"),os.readlink("/proc/self/ns/net"))
@@ -288,14 +350,16 @@ class Lab:
         finally:
             client.close()
         # Explicit timeout, not a failed startup, is the negative control.
-        unit, argv = self.launch("-m","keelaryn_access.cli","--config",str(self.config),lifetime=3)
+        unit, argv = self.launch("-m","keelaryn_access.cli","--config",str(self.config),lifetime=8)
         with subprocess.Popen(argv,env=ENV,cwd=REPO,stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE,stderr=subprocess.PIPE) as proc:
             try:
                 self.inspect_running(unit,proc)
-                code=proc.wait(timeout=12)
-                require(code!=0 and self.show(unit,"Result")=="timeout", "stall did not time out")
-                require(proc.stdout.read(1)==b"", "unexpected stalled request result")
+                code=proc.wait(timeout=18)
+                require(code!=0 and self.show(unit,"Result")=="timeout"
+                        and self.show(unit,"MainPID")=="0", "stall did not time out")
+                require(bool(select.select([proc.stdout],[],[],2)[0])
+                        and os.read(proc.stdout.fileno(),1)==b"", "unexpected stalled request result")
             finally:
                 if proc.poll() is None:
                     proc.kill()
@@ -320,7 +384,9 @@ class Lab:
             require(self.stage.parent==Path("/run") and
                     re.fullmatch(r"ag1-[a-f0-9]{16}",self.stage.name) and
                     stat.S_ISDIR(st.st_mode) and st.st_uid==0 and
+                    (st.st_dev,st.st_ino)==self.stage_identity and
                     not os.path.ismount(self.stage),"unsafe cleanup target")
+            no_stage_mounts(Path("/proc/self/mountinfo").read_text(), self.stage)
             root("rm","-rf","--one-file-system","--",self.stage)
             require(not self.stage.exists(),"fixture cleanup not proven")
 
@@ -336,6 +402,8 @@ def main():
     revision=command(["git","rev-parse","HEAD"]).stdout.decode().strip()
     require(re.fullmatch(r"[0-9a-f]{40}",revision),"source revision unknown")
     command(["git","diff","--quiet","HEAD","--"])
+    verify_source(REPO, command(["git","ls-tree","-r","-z",revision,"--","src","tests",
+                                "README.md","LICENSE","pyproject.toml",LOCK.name]).stdout)
     print(json.dumps({"revision":revision,"lock_sha256":hashlib.sha256(LOCK.read_bytes()).hexdigest(),
                       "python":platform.python_version(),"libc":platform.libc_ver()}))
     lab=Lab(site)
