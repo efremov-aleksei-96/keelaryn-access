@@ -51,9 +51,9 @@ Main qualification only after static admission, in disposable Linux x86_64 CPyth
 git diff --exit-code HEAD --
 test -z "$(git status --porcelain --untracked-files=all -- src tests)"
 python3.12 -m venv .venv
-.venv/bin/python -m pip --isolated --no-cache-dir download --require-hashes --only-binary=:all: --index-url https://pypi.org/simple -d .wheelhouse -r requirements-g1-linux-cp312-x86_64.txt
-.venv/bin/python -m pip --isolated --no-cache-dir install --no-index --find-links .wheelhouse --no-compile --require-hashes --only-binary=:all: -r requirements-g1-linux-cp312-x86_64.txt
-.venv/bin/python -m pip check
+.venv/bin/python -B -m pip --isolated --no-cache-dir download --require-hashes --only-binary=:all: --index-url https://pypi.org/simple -d .wheelhouse -r requirements-g1-linux-cp312-x86_64.txt
+.venv/bin/python -B -m pip --isolated --no-cache-dir install --no-index --find-links .wheelhouse --no-compile --require-hashes --only-binary=:all: -r requirements-g1-linux-cp312-x86_64.txt
+.venv/bin/python -B -m pip check
 ```
 
 Do not install third-party packages on the operational host. Source execution only, no build-system dependencies. Wheel notices remain in installed dependencies. Use a fresh checkout, venv and wheelhouse. Qualification checks the exact wheel archive hashes, every installed payload byte (except pip bootstrap and generated distribution metadata), and the exact staged payload before and after isolation. Changes require requalification. SDK runtime tests must not be skipped. Current wire tests target the 2025-11-25 handshake; real external transport and other protocol versions are not qualified.

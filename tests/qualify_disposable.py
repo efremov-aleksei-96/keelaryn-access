@@ -231,7 +231,8 @@ def locked_site():
             {k:v for k,(v,_) in pins.items()}, "installed set differs from lock")
     expected, generated = wheel_manifest(REPO/".wheelhouse", pins)
     verify_payload(site, expected, generated=generated, bootstrap=True)
-    command([sys.executable, "-I", "-m", "pip", "check"])
+    command([sys.executable, "-I", "-B", "-m", "pip", "check"])
+    verify_payload(site, expected, generated=generated, bootstrap=True)
     list(regular_tree(site))
     return site, expected
 
