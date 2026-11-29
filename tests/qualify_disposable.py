@@ -39,7 +39,9 @@ def command(argv, *, check=True, timeout=25, input=None):
     result = subprocess.run(argv, env=ENV, cwd=REPO, input=input,
                             capture_output=True, timeout=timeout)
     if check and result.returncode:
-        raise RuntimeError("command failed: " + Path(argv[0]).name)
+        detail=result.stderr.decode("utf-8",errors="replace")[:512]
+        raise RuntimeError("synthetic command failed: "+Path(argv[0]).name+
+                           " rc="+str(result.returncode)+" stderr="+repr(detail))
     return result
 
 
@@ -391,7 +393,14 @@ class Lab:
                                      self.payload_env,os.geteuid())
                 for prop, expected in self.expected_properties():
                     require(self.show(unit,prop)==expected, "unit property "+prop)
-                self.observe_payload(pid,uid,status)
+                try:
+                    self.observe_payload(pid,uid,status)
+                except RuntimeError:
+                    print(json.dumps({"observation_failure":unit,"observed_pid":pid,
+                                      "current_pid":self.show(unit,"MainPID"),
+                                      "unit_result":self.show(unit,"Result"),
+                                      "launcher_rc":process.poll()}),flush=True)
+                    raise
                 net = root("readlink", "/proc/"+pid+"/ns/net").stdout.decode().strip()
                 require(net and net != os.readlink("/proc/self/ns/net"), "payload network namespace")
                 require(self.show(unit,"MainPID")==pid and process.poll() is None,
