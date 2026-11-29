@@ -1,5 +1,5 @@
 """G2 initial permanent tests; no operational paths or services."""
-import hashlib
+import errno
 import os
 from pathlib import Path
 import tempfile
@@ -9,7 +9,7 @@ from unittest.mock import patch
 from keelaryn_access.read_core import AccessError, Scope
 from keelaryn_access.write_core import (
     WriteScope, Journal, GEN_SCHEMA, encoded, request, digest,
-    MAX_RECEIPTS, DATA_TMP,
+    DATA_TMP, PENDING_TMP, RECEIPT_TMP,
 )
 
 
@@ -138,3 +138,112 @@ class SyntheticWrite(unittest.TestCase):
         with self.assertRaisesRegex(AccessError,"^INVALID$"):
             self.open_journal().replace(tx,b"other")
         self.assertFalse((self.journal/"pending.json").exists())
+
+    def fail_after_rename(self,name):
+        original=os.replace
+        def cut(src,dst,*args,**kwargs):
+            result=original(src,dst,*args,**kwargs)
+            if dst==name:raise OSError(errno.EIO,"synthetic cut")
+            return result
+        return patch("keelaryn_access.write_core.os.replace",side_effect=cut)
+
+    def test_cut_after_pending_publication_retries(self):
+        tx,raw=self.tx()
+        with self.fail_after_rename("pending.json"),self.assertRaises(OSError):
+            self.open_journal().replace(tx,raw)
+        self.assertEqual(self.file.read_bytes(),b"old")
+        self.assertTrue((self.journal/"pending.json").exists())
+        self.assertEqual(self.open_journal().replace(tx,raw)["receipt"]["result"],"committed")
+
+    def test_cut_after_document_publication_finishes_without_rewrite(self):
+        tx,raw=self.tx()
+        with self.fail_after_rename("sample.md"),self.assertRaises(OSError):
+            self.open_journal().replace(tx,raw)
+        self.assertEqual(self.file.read_bytes(),b"new")
+        inode=self.file.stat().st_ino
+        result=self.open_journal().recover(self.gen,self.rid,tx["fingerprint"],"finish")
+        self.assertEqual(result["receipt"]["result"],"committed")
+        self.assertEqual(self.file.stat().st_ino,inode)
+
+    def test_cut_after_receipt_publication_never_overwrites_receipt(self):
+        tx,raw=self.tx()
+        name=self.rid+".json"
+        with self.fail_after_rename(name),self.assertRaises(OSError):
+            self.open_journal().replace(tx,raw)
+        p=self.receipts/name
+        previous=(p.read_bytes(),p.stat().st_ino)
+        self.assertTrue((self.journal/"pending.json").exists())
+        self.assertEqual(self.open_journal().replace(tx,raw)["receipt"]["result"],"committed")
+        self.assertEqual((p.read_bytes(),p.stat().st_ino),previous)
+        self.assertFalse((self.journal/"pending.json").exists())
+
+    def test_cut_after_pending_unlink_returns_existing_receipt(self):
+        tx,raw=self.tx()
+        original=os.unlink
+        def cut(name,*args,**kwargs):
+            result=original(name,*args,**kwargs)
+            if name=="pending.json":raise OSError(errno.EIO,"synthetic cut")
+            return result
+        with patch("keelaryn_access.write_core.os.unlink",side_effect=cut),self.assertRaises(OSError):
+            self.open_journal().replace(tx,raw)
+        self.assertFalse((self.journal/"pending.json").exists())
+        inode=self.file.stat().st_ino
+        self.assertEqual(self.open_journal().replace(tx,raw)["receipt"]["result"],"committed")
+        self.assertEqual(self.file.stat().st_ino,inode)
+
+    def test_enospc_during_data_staging_preserves_old_and_pending(self):
+        tx,raw=self.tx()
+        self.open_journal().begin(tx,raw)
+        with patch("keelaryn_access.write_core.os.write",side_effect=OSError(errno.ENOSPC,"synthetic")),self.assertRaises(OSError):
+            self.open_journal().replace(tx,raw)
+        self.assertEqual(self.file.read_bytes(),b"old")
+        self.assertTrue((self.journal/"pending.json").exists())
+        self.assertTrue((self.docs/DATA_TMP).exists())
+        self.assertEqual(self.open_journal().replace(tx,raw)["receipt"]["result"],"committed")
+        self.assertFalse((self.docs/DATA_TMP).exists())
+
+    def test_orphan_intent_stage_is_locked_and_retained(self):
+        tx,raw=self.tx()
+        with patch("keelaryn_access.write_core.os.replace",side_effect=OSError(errno.EIO,"synthetic")),self.assertRaises(OSError):
+            self.open_journal().replace(tx,raw)
+        orphan=self.journal/PENDING_TMP
+        self.assertTrue(orphan.exists())
+        before=orphan.read_bytes()
+        with self.assertRaisesRegex(AccessError,"^LOCKED$"):
+            self.open_journal()
+        self.assertEqual(orphan.read_bytes(),before)
+        self.assertEqual(self.file.read_bytes(),b"old")
+
+    def test_pending_other_request_and_third_hash_are_locked(self):
+        tx,raw=self.tx()
+        self.open_journal().begin(tx,raw)
+        other,data=self.tx(rid="3"*32)
+        with self.assertRaisesRegex(AccessError,"^BUSY$"):
+            self.open_journal().replace(other,data)
+        self.file.write_bytes(b"third")
+        with self.assertRaisesRegex(AccessError,"^LOCKED$"):
+            self.open_journal().replace(tx,raw)
+        with self.assertRaisesRegex(AccessError,"^LOCKED$"):
+            self.open_journal().recover(self.gen,self.rid,tx["fingerprint"],"cancel")
+        self.assertEqual(self.file.read_bytes(),b"third")
+
+    def test_capacity_full_preserves_receipt_and_read(self):
+        tx,raw=self.tx()
+        with patch("keelaryn_access.write_core.MAX_RECEIPTS",1):
+            self.open_journal().replace(tx,raw)
+            self.assertEqual(self.open_journal().replace(tx,raw)["receipt"]["result"],"committed")
+            other,data=self.tx("next","3"*32,digest(b"new"))
+            with self.assertRaisesRegex(AccessError,"^LIMIT$"):
+                self.open_journal().replace(other,data)
+        self.assertEqual(self.file.read_bytes(),b"new")
+
+    def test_known_receipt_staging_failure_is_recoverable(self):
+        tx,raw=self.tx()
+        self.open_journal().begin(tx,raw)
+        self.file.write_bytes(raw)
+        with patch("keelaryn_access.write_core.os.write",side_effect=OSError(errno.ENOSPC,"synthetic")),self.assertRaises(OSError):
+            self.open_journal().recover(self.gen,self.rid,tx["fingerprint"],"finish")
+        self.assertTrue((self.receipts/RECEIPT_TMP).exists())
+        self.assertTrue((self.journal/"pending.json").exists())
+        self.assertEqual(self.open_journal().recover(self.gen,self.rid,tx["fingerprint"],"finish")["receipt"]["result"],"committed")
+        self.assertFalse((self.receipts/RECEIPT_TMP).exists())

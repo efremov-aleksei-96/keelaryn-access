@@ -15,9 +15,9 @@ import stat
 import time
 
 from .read_core import (
-    AccessError, Scope, DIR, PATH, READ, SHA, _absolute_parts,
+    AccessError, Scope, DIR, PATH, READ, SHA, MAX_DOCUMENT, _absolute_parts,
     _absolute_directory, _directory, _document, _metadata, _parts,
-    _pinned, _read_regular, _root,
+    _read_regular,
 )
 
 IDENT = re.compile(r"[0-9a-f]{32}", re.ASCII)
@@ -253,7 +253,9 @@ class Journal:
         for fd in (docs,journal,receipts):
             _directory(fd,scope.read)
             _no_xattrs(fd)
-        require(len({os.fstat(fd).st_dev for fd in (docs,journal,receipts)})==1)
+        identities={(os.fstat(fd).st_dev,os.fstat(fd).st_ino)
+                    for fd in (docs,journal,receipts)}
+        require(len(identities)==3 and len({dev for dev,_ in identities})==1)
         generation=_record(journal,"generation.json",scope)
         require(set(generation)=={"schema","generation"} and generation["schema"]==GEN_SCHEMA
                 and matches(IDENT,generation["generation"]))
@@ -298,7 +300,7 @@ class Journal:
                 os.close(pin)
 
     def current(self,tx, *, sync=False):
-        raw=_file_bytes(self.docs,tx["path"],self.scope,2*1024*1024,sync=sync)
+        raw=_file_bytes(self.docs,tx["path"],self.scope,MAX_DOCUMENT,sync=sync)
         try:
             raw.decode("utf-8")
         except UnicodeError:
@@ -405,13 +407,23 @@ class Journal:
 
 @contextmanager
 def opened(scope):
-    with locked(scope), _root(scope.read) as docs, \
-            _absolute_directory(scope.journal,scope.read.uid) as journal:
-        receipts=os.open("receipts",DIR,dir_fd=journal)
+    with locked(scope), _absolute_directory(os.path.dirname(scope.read.root),0) as parent:
+        st=os.fstat(parent)
+        require(st.st_uid==0 and not st.st_mode & 0o022)
+        # Both mutable roots are children of one root-owned, non-writable parent.
+        docs=os.open(os.path.basename(scope.read.root),DIR,dir_fd=parent)
         try:
-            yield Journal(scope,docs,journal,receipts)
+            journal=os.open(os.path.basename(scope.journal),DIR,dir_fd=parent)
+            try:
+                receipts=os.open("receipts",DIR,dir_fd=journal)
+                try:
+                    yield Journal(scope,docs,journal,receipts)
+                finally:
+                    os.close(receipts)
+            finally:
+                os.close(journal)
         finally:
-            os.close(receipts)
+            os.close(docs)
 
 
 def replace_document(scope,generation,request_id,owner,path,expected_sha256,content):
