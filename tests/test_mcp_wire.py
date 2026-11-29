@@ -135,7 +135,7 @@ class MCPWire(Fixture):
             self.assertFalse(self.decode_tool(answer)["ok"])
         else:
             self.assertIn("error", answer)
-        self.assertIn("error", c.request("unknown/method", {}))
+        self.assertEqual(c.request("unknown/method", {})["error"]["code"], -32601)
         self.assertTrue(self.decode_tool(c.tool("list_documents", {}))["ok"])
         self.assertEqual(self.sample.read_bytes(), "synthetic 😀 needle".encode())
         c.close(require_success=True)
@@ -165,3 +165,16 @@ class MCPWire(Fixture):
         self.assertTrue(value["ok"])
         self.assertEqual(value["result"]["content"], "\x00"*(12*1024))
         c.close(require_success=True)
+
+    def test_reused_request_id_rejected(self):
+        c=self.client()
+        c.request("tools/list",{})
+        c.send({"jsonrpc":"2.0","method":"tools/list","id":str(c.counter),"params":{}})
+        c.proc.stdin.close()
+        self.assertNotEqual(c.proc.wait(timeout=12),0)
+        self.assertFalse(c.pending)
+        self.assertTrue(select.select([c.proc.stdout],[],[],2)[0])
+        self.assertEqual(os.read(c.proc.stdout.fileno(),1),b"")
+        c.err.seek(0)
+        self.assertEqual(c.err.read(4096),b"ACCESS_STDIO_REJECTED\n")
+        c.close()

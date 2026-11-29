@@ -6,7 +6,7 @@ import unittest
 import zipfile
 
 from qualify_disposable import (verify_source, readonly_mounts, no_stage_mounts,
-                                wheel_manifest, verify_payload)
+                                wheel_manifest, verify_payload, process_identity)
 
 
 class QualificationControls(unittest.TestCase):
@@ -26,6 +26,11 @@ class QualificationControls(unittest.TestCase):
                 rows.append(f"100644 blob {digest}\t{name}".encode())
             tree = b"\0".join(rows)+b"\0"
             verify_source(repo, tree)
+            shadow=repo/"json.py"
+            shadow.write_text("unexpected")
+            with self.assertRaises(RuntimeError):
+                verify_source(repo,tree)
+            shadow.unlink()
             extra = repo/"src"/"unexpected.py"
             extra.write_text("unexpected")
             with self.assertRaises(RuntimeError):
@@ -93,3 +98,18 @@ class QualificationControls(unittest.TestCase):
                 pins={"synthetic":("1",hashlib.sha256(wheel.read_bytes()).hexdigest())}
                 with self.assertRaises(RuntimeError):
                     wheel_manifest(wh,pins)
+
+    def test_actual_process_identity_rejects_admin_and_env(self):
+        status="Uid:\t2000 2000 2000 2000\nNoNewPrivs:\t1\nCapEff:\t0\nCapBnd:\t0\nCapPrm:\t0\n"
+        env={"PATH":"/usr/bin:/bin","LANG":"C.UTF-8"}
+        raw=b"PATH=/usr/bin:/bin\0LANG=C.UTF-8\0"
+        self.assertEqual(process_identity(status,raw,env,1000),2000)
+        for bad in (status.replace("2000","1000"),status.replace("2000","0",1),
+                    status.replace("CapEff:\t0","CapEff:\t1"),
+                    status.replace("NoNewPrivs:\t1","NoNewPrivs:\t0")):
+            with self.assertRaises(RuntimeError):
+                process_identity(bad,raw,env,1000)
+        for bad in (raw+b"SECRET=synthetic\0",raw+b"LANG=C.UTF-8\0",
+                    raw.replace(b"/usr/bin:/bin",b"/synthetic")):
+            with self.assertRaises(RuntimeError):
+                process_identity(status,bad,env,1000)

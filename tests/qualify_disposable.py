@@ -85,6 +85,9 @@ def verify_source(repo, raw_tree):
                 and all(p not in ("", ".", "..") for p in path.split("/"))
                 and path not in expected, "invalid Git source tree")
         expected[path] = digest
+    require({p.name for p in repo.iterdir()} <=
+            fixed | {"src","tests",".git",".venv",".wheelhouse"},
+            "unexpected checkout root entry")
     actual = set(fixed)
     for folder in ("src", "tests"):
         require((repo/folder).is_dir() and not (repo/folder).is_symlink(),
@@ -102,6 +105,28 @@ def verify_source(repo, raw_tree):
         if path.startswith("src/"):
             payload[path[4:]] = hashlib.sha256(raw).hexdigest()
     return payload
+
+
+def process_identity(status, raw_env, expected_env, operator_uid):
+    fields = dict(line.split(":",1) for line in status.splitlines() if ":" in line)
+    uids = fields["Uid"].split()
+    require(len(uids)==4 and all(x.isdecimal() and int(x)>0
+                and int(x)!=operator_uid for x in uids), "payload UID separation")
+    require(fields["NoNewPrivs"].strip()=="1" and
+            all(int(fields[k].strip(),16)==0 for k in ("CapEff","CapBnd","CapPrm")),
+            "payload privilege boundary")
+    entries = {}
+    for item in raw_env.split(b"\0"):
+        if not item:
+            continue
+        key,value=item.decode("utf-8").split("=",1)
+        require(key not in entries,"duplicate environment key")
+        entries[key]=value
+    # Python may normalize LC_CTYPE on startup; no other additions allowed.
+    if entries.get("LC_CTYPE") in ("C.UTF-8","C.utf8"):
+        entries.pop("LC_CTYPE")
+    require(entries==expected_env, "unexpected payload environment")
+    return int(uids[1])
 
 
 def readonly_mounts(raw, paths):
@@ -260,6 +285,7 @@ class Lab:
         self.units = []
         self.owned = False
         self.python = str(Path(sys._base_executable).resolve())
+        self.payload_env = {**ENV, "PYTHONPATH":str(self.stage/"src")+":"+str(self.stage/"deps")}
         require(self.python.startswith(("/usr/", "/opt/")), "unexpected base interpreter")
 
     def setup(self):
@@ -329,23 +355,26 @@ class Lab:
         argv = ["sudo","-n","systemd-run","--quiet","--wait","--pipe",
                 "--service-type=exec","--unit="+unit]
         argv += ["--property="+p for p in props]
-        argv += ["/usr/bin/env","-i","PATH=/usr/bin:/bin","LANG=C.UTF-8",
-                 "PYTHONPATH="+str(self.stage/"src")+":"+str(self.stage/"deps"),
+        argv += ["/usr/bin/env","-i",*[k+"="+v for k,v in self.payload_env.items()],
                  self.python,"-B","-S",*args]
         return unit, argv
 
-    def inspect_running(self, unit, process):
+    def inspect_running(self, unit, process, argv):
         deadline = time.monotonic()+5
         while time.monotonic() < deadline:
             require(process.poll() is None, "launcher exited before observation")
             pid = self.show(unit, "MainPID")
             if pid.isdigit() and int(pid)>1:
-                raw = root("cat", "/proc/"+pid+"/status").stdout.decode()
-                st = dict(line.split(":",1) for line in raw.splitlines() if ":" in line)
-                require(all(int(x)>0 for x in st["Uid"].split()), "root payload")
-                require(st["NoNewPrivs"].strip()=="1" and
-                        all(int(st[k].strip(),16)==0 for k in ("CapEff","CapBnd","CapPrm")),
-                        "payload privilege boundary")
+                prefix="/proc/"+pid
+                executable=root("readlink",prefix+"/exe").stdout.decode().strip()
+                cmdline=root("cat",prefix+"/cmdline").stdout.split(b"\0")
+                expected=[x.encode() for x in argv[argv.index(self.python):]]+[b""]
+                if executable!=self.python or cmdline!=expected:
+                    time.sleep(0.1)
+                    continue
+                uid=process_identity(root("cat",prefix+"/status").stdout.decode(),
+                                     root("cat",prefix+"/environ").stdout,
+                                     self.payload_env,os.geteuid())
                 for prop, expected in (("DynamicUser","yes"),("ProtectHome","yes"),
                                        ("ProtectSystem","strict"),("PrivateNetwork","yes"),
                                        ("PrivateDevices","yes"),("NoNewPrivileges","yes"),
@@ -357,7 +386,8 @@ class Lab:
                 require(net and net != os.readlink("/proc/self/ns/net"), "payload network namespace")
                 require(self.show(unit,"MainPID")==pid and process.poll() is None,
                         "payload identity drift")
-                print(json.dumps({"observed_nonroot_unit":unit,"uid":int(st["Uid"].split()[1]),
+                print(json.dumps({"observed_nonroot_unit":unit,"uid":uid,
+                                  "actual_interpreter":True,"exact_environment":True,
                                   "readonly_mounts":True,"separate_network":True}))
                 return
             time.sleep(0.1)
@@ -369,7 +399,7 @@ class Lab:
         with subprocess.Popen(argv, env=ENV, cwd=REPO, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
             try:
-                self.inspect_running(unit,proc)
+                self.inspect_running(unit,proc,argv)
                 out,_ = proc.communicate(input=request,timeout=15)
                 result=json.loads(out)
                 require(proc.returncode==(0 if result["ok"] else 1), "CLI result/exit conflict")
@@ -389,22 +419,23 @@ class Lab:
         require(set(observed)==required and all(v is True for v in observed.values()), "independent OS probe")
         print(json.dumps({"isolation_probe":observed},sort_keys=True))
         cases = [
-            ("list_documents",{},True),
-            ("read_document",{"path":"sample.md"},True),
-            ("search_documents",{"query":"needle"},True),
-            ("read_document",{"path":"unallowed.md"},False),
-            ("read_document",{"path":"../private/hidden.md"},False),
-            ("list_documents",{"root":str(self.private)},False),
+            ("list_documents",{},None),
+            ("read_document",{"path":"sample.md"},None),
+            ("search_documents",{"query":"needle"},None),
+            ("read_document",{"path":"unallowed.md"},"DENIED"),
+            ("read_document",{"path":"../private/hidden.md"},"INVALID"),
+            ("list_documents",{"root":str(self.private)},"INVALID"),
         ]
         unit, argv = self.launch("-m","keelaryn_access.mcp_stdio","--config",str(self.config))
         client = WireClient(argv,ENV,REPO)
         try:
-            self.inspect_running(unit,client.proc)
+            self.inspect_running(unit,client.proc,argv)
             client.initialize()
             tools=client.request("tools/list",{})["result"]["tools"]
             require(len(tools)==3 and {t["name"] for t in tools}==
                     {"list_documents","read_document","search_documents"}, "tool surface")
-            for name,args,expected in cases:
+            for name,args,error in cases:
+                expected=error is None
                 cli=self.cli(name,args)
                 response=client.tool(name,args)["result"]
                 require(len(response["content"])==1 and response["content"][0]["type"]=="text",
@@ -412,7 +443,9 @@ class Lab:
                 mcp=json.loads(response["content"][0]["text"])
                 require(cli==mcp and mcp["ok"] is expected and
                         response.get("isError",False) is (not expected), "CLI/MCP equivalence")
-                if name=="read_document" and expected:
+                if not expected:
+                    require(mcp=={"ok":False,"error":error}, "independent denial")
+                elif name=="read_document":
                     require(mcp["result"]["content"]==SAMPLE.decode() and
                             mcp["result"]["sha256"]==hashlib.sha256(SAMPLE).hexdigest(),
                             "independent document identity")
@@ -430,7 +463,7 @@ class Lab:
         with subprocess.Popen(argv,env=ENV,cwd=REPO,stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE,stderr=subprocess.PIPE) as proc:
             try:
-                self.inspect_running(unit,proc)
+                self.inspect_running(unit,proc,argv)
                 code=proc.wait(timeout=18)
                 require(code!=0 and self.show(unit,"Result")=="timeout"
                         and self.show(unit,"MainPID")=="0", "stall did not time out")
