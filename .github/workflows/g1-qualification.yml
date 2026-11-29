@@ -71,4 +71,4 @@ jobs:
           set -euo pipefail
           cd "$G1_SOURCE"
           test "$(git rev-parse HEAD)" = 62a627124e88ac8baf89659c9fb140e01ec36c78
-          env -i PATH=/usr/bin:/bin HOME="$G1_HOME" LANG=C.UTF-8 GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" PYTHONNOUSERSITE=1 .venv/bin/python -B tests/qualify_disposable.py --disposable
+          env -i PATH=/usr/bin:/bin HOME="$G1_HOME" LANG=C.UTF-8 GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" PYTHONNOUSERSITE=1 PYTHONPATH="$G1_SOURCE/src" .venv/bin/python -B tests/qualify_disposable.py --disposable
