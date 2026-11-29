@@ -1,0 +1,52 @@
+name: G1 synthetic qualification a96eb80
+on:
+  push:
+    branches:
+      - qualification/g1-a96eb80
+permissions: {}
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Verify hosted runner and fetch exact public source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_ACTIONS" = true
+          test "$(uname -m)" = x86_64
+          test "$(id -u)" != 0
+          /usr/bin/python3.12 -V
+          sudo -n true
+          work="$(mktemp -d "$RUNNER_TEMP/g1-a96eb80.XXXXXXXX")"
+          mkdir -m 700 "$work/home"
+          env -i PATH=/usr/bin:/bin HOME="$work/home" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git init "$work/source"
+          cd "$work/source"
+          env -i PATH=/usr/bin:/bin HOME="$work/home" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git fetch --depth=1 https://github.com/efremov-aleksei-96/keelaryn-access.git a96eb80cfbe3c455f37da77eb455c5c9ee1b54bb
+          env -i PATH=/usr/bin:/bin HOME="$work/home" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 git -c core.hooksPath=/dev/null checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = a96eb80cfbe3c455f37da77eb455c5c9ee1b54bb
+          test "$(git rev-parse HEAD^{tree})" = a9d028a45e3544f8a06e3ad4d4ec3f77ebbd4b0b
+          echo '323c95f7966f506ba7e3add3ec6436a827b91d4d009409e63cf0fec0b7bcd41d  requirements-g1-linux-cp312-x86_64.txt' | sha256sum -c -
+          test -z "$(git status --porcelain --untracked-files=all)"
+          printf 'G1_SOURCE=%s\n' "$work/source" >> "$GITHUB_ENV"
+          printf 'G1_HOME=%s\n' "$work/home" >> "$GITHUB_ENV"
+          printf 'G1_EXACT_SOURCE_PASS %s\n' "$(git rev-parse HEAD)"
+      - name: Clean hash-locked installation
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$G1_SOURCE"
+          test ! -e .venv
+          test ! -e .wheelhouse
+          env -i PATH=/usr/bin:/bin HOME="$G1_HOME" LANG=C.UTF-8 /usr/bin/python3.12 -m venv .venv
+          env -i PATH=/usr/bin:/bin HOME="$G1_HOME" LANG=C.UTF-8 PIP_CONFIG_FILE=/dev/null .venv/bin/python -m pip --isolated --disable-pip-version-check --no-cache-dir download --require-hashes --only-binary=:all: --index-url https://pypi.org/simple -d .wheelhouse -r requirements-g1-linux-cp312-x86_64.txt
+          env -i PATH=/usr/bin:/bin HOME="$G1_HOME" LANG=C.UTF-8 PIP_CONFIG_FILE=/dev/null .venv/bin/python -m pip --isolated --disable-pip-version-check --no-cache-dir install --no-index --find-links .wheelhouse --no-compile --require-hashes --only-binary=:all: -r requirements-g1-linux-cp312-x86_64.txt
+          env -i PATH=/usr/bin:/bin HOME="$G1_HOME" LANG=C.UTF-8 .venv/bin/python -I -m pip check
+      - name: G1 full regression and disposable isolation
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$G1_SOURCE"
+          test "$(git rev-parse HEAD)" = a96eb80cfbe3c455f37da77eb455c5c9ee1b54bb
+          env -i PATH=/usr/bin:/bin HOME="$G1_HOME" LANG=C.UTF-8 GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" PYTHONNOUSERSITE=1 .venv/bin/python -B tests/qualify_disposable.py --disposable
