@@ -43,6 +43,28 @@ jobs:
           env -i PATH=/usr/bin:/bin HOME="$G1_HOME" LANG=C.UTF-8 PIP_CONFIG_FILE=/dev/null .venv/bin/python -m pip --isolated --disable-pip-version-check --no-cache-dir download --require-hashes --only-binary=:all: --index-url https://pypi.org/simple -d .wheelhouse -r requirements-g1-linux-cp312-x86_64.txt
           env -i PATH=/usr/bin:/bin HOME="$G1_HOME" LANG=C.UTF-8 PIP_CONFIG_FILE=/dev/null .venv/bin/python -m pip --isolated --disable-pip-version-check --no-cache-dir install --no-index --find-links .wheelhouse --no-compile --require-hashes --only-binary=:all: -r requirements-g1-linux-cp312-x86_64.txt
           env -i PATH=/usr/bin:/bin HOME="$G1_HOME" LANG=C.UTF-8 .venv/bin/python -I -m pip check
+      - name: Diagnose exact installed payload without executing SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$G1_SOURCE"
+          env -i PATH=/usr/bin:/bin HOME="$G1_HOME" LANG=C.UTF-8 PYTHONNOUSERSITE=1 .venv/bin/python -B - <<'PY'
+          import sys,sysconfig,re
+          from pathlib import Path
+          sys.path.insert(0,'tests')
+          import qualify_disposable as q
+          pins={}
+          for l in q.LOCK.read_text().splitlines():
+              if l and not l.startswith('#'):
+                  n,v,h=re.fullmatch(r'([A-Za-z0-9_.-]+)==([A-Za-z0-9_.-]+) --hash=sha256:([a-f0-9]{64})',l.split('#',1)[0].strip()).groups()
+                  pins[q.normalize(n)]=(v,h)
+          expected,generated=q.wheel_manifest(Path('.wheelhouse'),pins)
+          site=Path(sysconfig.get_paths()['purelib'])
+          actual={p.relative_to(site).as_posix() for p,st in q.regular_tree(site) if p.is_file()}
+          actual={p for p in actual if p.split('/')[0]!='pip' and not (p.split('/')[0].startswith('pip-') and p.split('/')[0].endswith('.dist-info'))}
+          print('G1_UNEXPECTED_PAYLOAD',sorted(actual-set(expected)-generated))
+          print('G1_MISSING_PAYLOAD',sorted(set(expected)-actual))
+          PY
       - name: G1 full regression and disposable isolation
         shell: bash
         run: |
