@@ -2,9 +2,9 @@
 
 Minimal independent Linux file-access layer for people and AI.
 
-## G1 development checkpoint — core only
+## G1 development checkpoint — core and CLI
 
-This branch adds a standard-library Python 3.12+ read-only core and permanent
+This branch adds a standard-library Python 3.12+ read-only core, trusted configuration, CLI and permanent
 synthetic regressions. It is not a release or a deployable service. G0 design
 approved; G1 remains incomplete. G2–G4 and production are locked.
 
@@ -22,9 +22,8 @@ PYTHONPATH=src python3 -B -m unittest discover -s tests -v
 ```
 
 All fixtures are generated in temporary directories. No additional runtime
-dependencies for this core. No CI workflow, installation, CLI/MCP endpoint,
-service or network transport is provided yet. G1 still requires trusted
-configuration loading, bounded protocol input/output, official MCP SDK and
+dependencies for this core. CLI and shared bounded JSON are present; the MCP adapter, installation and
+OS qualification are pending. No CI workflow, service or network transport. G1 still requires official MCP SDK and
 its exact dependency/license lock, CLI/MCP equivalence, OS read-only isolation,
 clean Linux installation and qualification on a pinned revision. No production
 access or release is implied.
@@ -37,3 +36,9 @@ Design patterns reviewed from public Keelaryn source at
 `test_local_ro.py`, `test_system_ro.py`. New core implementation; no legacy
 scope registry, runtime configuration, write paths or benchmark tools copied.
 Original MIT notice retained in LICENSE.
+
+## CLI checkpoint
+
+Operator-selected absolute config file; exact schema and non-symlinked regular file. Same-UID config is for trusted synthetic local use only. Root-owned configuration and read-only OS isolation remain qualification requirements.
+
+Config keys: schema `keelaryn-access.read.v1`, root, allow, uid, gid, dir_mode (octal string), file_mode (octal string). CLI: `PYTHONPATH=src python3 -B -m keelaryn_access.cli --config /tmp/synthetic-config.json`. Send one newline-delimited JSON object with keys `tool` and `arguments`, then EOF. Only the three read operations; 16 KiB frame before JSON decode; duplicate keys and unknown fields rejected. Run `PYTHONPATH=src python3 -B -m unittest discover -s tests -v` under non-root Linux. No real data.

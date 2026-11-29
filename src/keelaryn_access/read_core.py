@@ -54,8 +54,8 @@ class Scope:
                 or os.path.normpath(self.root) != self.root
                 or "\x00" in self.root):
             raise AccessError("INVALID")
-        if (type(self.uid) is not int or self.uid < 0
-                or type(self.gid) is not int or self.gid < 0
+        if (type(self.uid) is not int or not 0 <= self.uid < 2**32 - 1
+                or type(self.gid) is not int or not 0 <= self.gid < 2**32 - 1
                 or type(self.dir_mode) is not int
                 or self.dir_mode not in (0o700, 0o750, 0o755)
                 or type(self.file_mode) is not int
@@ -82,33 +82,50 @@ def _directory(fd, scope):
         raise AccessError("UNSAFE")
 
 
-def _ancestor(fd, scope):
+def _ancestor(fd, trusted_uid):
     st = os.fstat(fd)
     sticky = st.st_uid == 0 and bool(st.st_mode & stat.S_ISVTX)
-    if (not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, scope.uid)
+    if (not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, trusted_uid)
             or (st.st_mode & 0o022 and not sticky)):
         raise AccessError("UNSAFE")
 
 
+def _absolute_parts(path, *, allow_root=False):
+    if (type(path) is not str or not 1 <= len(path) <= 1024
+            or not path.startswith("/") or path.startswith("//")
+            or os.path.normpath(path) != path or "\x00" in path
+            or (path == "/" and not allow_root)):
+        raise AccessError("INVALID")
+    return [] if path == "/" else path[1:].split("/")
+
+
 @contextmanager
-def _root(scope):
-    if type(scope) is not Scope or os.geteuid() == 0:
-        raise AccessError("DENIED")
+def _absolute_directory(path, trusted_uid):
+    parts = _absolute_parts(path, allow_root=True)
     fd = None
     try:
         fd = os.open("/", DIR)
-        for part in scope.root[1:].split("/"):
-            _ancestor(fd, scope)
+        for part in parts:
+            _ancestor(fd, trusted_uid)
             nxt = os.open(part, DIR, dir_fd=fd)
             os.close(fd)
             fd = nxt
-        _directory(fd, scope)
+        _ancestor(fd, trusted_uid)
         yield fd
     except OSError:
         raise AccessError("UNAVAILABLE") from None
     finally:
         if fd is not None:
             os.close(fd)
+
+
+@contextmanager
+def _root(scope):
+    if type(scope) is not Scope or os.geteuid() == 0:
+        raise AccessError("DENIED")
+    with _absolute_directory(scope.root, scope.uid) as fd:
+        _directory(fd, scope)
+        yield fd
 
 
 @contextmanager
@@ -154,33 +171,38 @@ def _pinned(root, scope, path):
             os.close(fd)
 
 
+def _read_regular(pinned, before, budget):
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+        raise AccessError("UNSAFE")
+    if not 0 <= before.st_size <= budget:
+        raise AccessError("LIMIT")
+    fd = os.open(f"/proc/self/fd/{pinned}", READ)
+    try:
+        if _metadata(os.fstat(fd)) != _metadata(before):
+            raise AccessError("CHANGED")
+        chunks = []
+        remaining = before.st_size
+        while remaining:
+            data = os.read(fd, min(remaining, 65536))
+            if not data:
+                raise AccessError("CHANGED")
+            chunks.append(data)
+            remaining -= len(data)
+        if os.read(fd, 1) or _metadata(os.fstat(fd)) != _metadata(before):
+            raise AccessError("CHANGED")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 def _load(root, scope, path, budget=MAX_DOCUMENT):
     with _pinned(root, scope, path) as (pinned, before):
-        if before.st_size > budget:
-            raise AccessError("LIMIT")
-        # Linux procfs reopens the already inspected inode, not the name.
-        fd = os.open(f"/proc/self/fd/{pinned}", READ)
+        raw = _read_regular(pinned, before, budget)
         try:
-            if _metadata(os.fstat(fd)) != _metadata(before):
-                raise AccessError("CHANGED")
-            chunks = []
-            remaining = before.st_size
-            while remaining:
-                data = os.read(fd, min(remaining, 65536))
-                if not data:
-                    raise AccessError("CHANGED")
-                chunks.append(data)
-                remaining -= len(data)
-            if os.read(fd, 1) or _metadata(os.fstat(fd)) != _metadata(before):
-                raise AccessError("CHANGED")
-            raw = b"".join(chunks)
-            try:
-                raw.decode("utf-8", errors="strict")
-            except UnicodeError:
-                raise AccessError("INVALID_ENCODING") from None
-            return raw, hashlib.sha256(raw).hexdigest()
-        finally:
-            os.close(fd)
+            raw.decode("utf-8", errors="strict")
+        except UnicodeError:
+            raise AccessError("INVALID_ENCODING") from None
+        return raw, hashlib.sha256(raw).hexdigest()
 
 
 def list_documents(scope):
