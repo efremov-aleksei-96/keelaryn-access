@@ -74,7 +74,8 @@ class WriteScope:
         _absolute_parts(self.journal)
         _absolute_parts(self.lock)
         require(os.path.dirname(self.read.root) == os.path.dirname(self.journal)
-                and self.read.root != self.journal, "INVALID")
+                and self.read.root != self.journal
+                and os.path.basename(self.journal)=="journal", "INVALID")
         parent = os.path.dirname(self.read.root)
         require(os.path.commonpath([parent, self.lock]) != parent, "INVALID")
         require(type(self.lock_dev) is int and self.lock_dev >= 0
@@ -340,18 +341,35 @@ class Journal:
         os.fsync(self.journal)
         return receipt
 
+    def sync_pending(self):
+        require(self.pending is not None)
+        raw=_file_bytes(self.journal,"pending.json",self.scope,MAX_RECORD,sync=True)
+        require(raw==encoded(self.pending))
+        os.fsync(self.journal)
+
     def replace(self,tx,raw):
+        _validate_tx(tx,self.scope)
+        require(type(raw) is bytes and len(raw)<=MAX_CONTENT
+                and digest(raw)==tx["new_sha256"],"INVALID")
         require(tx["generation"]==self.generation,"STALE_GENERATION")
         old=self.records.get(tx["request_id"])
         if old is not None:
             require(old["fingerprint"]==tx["fingerprint"],"CONFLICT")
             if self.pending is not None and self.pending["request_id"]==tx["request_id"]:
+                self.sync_pending()
                 old=self.finalize(tx,old["result"])
+            else:
+                name=tx["request_id"]+".json"
+                require(_file_bytes(self.receipts,name,self.scope,MAX_RECORD,sync=True)
+                        ==encoded(old))
+                os.fsync(self.receipts)
+                os.fsync(self.journal)
             return {"receipt":old,"current_sha256":self.current(tx)}
         if self.pending is None:
             self.begin(tx,raw)
         else:
             require(self.pending==tx,"BUSY")
+        self.sync_pending()
         current=self.current(tx)
         require(current in (tx["old_sha256"],tx["new_sha256"]))
         if tx["old_sha256"]==tx["new_sha256"]:
@@ -368,6 +386,7 @@ class Journal:
         tx=self.pending
         require(tx is not None and tx["request_id"]==request_id
                 and tx["fingerprint"]==fingerprint,"CONFLICT")
+        self.sync_pending()
         old=self.records.get(request_id)
         current=self.current(tx)
         if old is not None:
@@ -404,6 +423,10 @@ def replace_document(scope,generation,request_id,owner,path,expected_sha256,cont
     except OSError:
         # No blind retry: status/recovery must reconcile the durable state.
         raise AccessError("UNKNOWN_OUTCOME") from None
+    except AccessError as exc:
+        if str(exc)=="UNAVAILABLE":
+            raise AccessError("UNKNOWN_OUTCOME") from None
+        raise
 
 
 def transaction_status(scope,request_id):
@@ -426,3 +449,7 @@ def recover_transaction(scope,generation,request_id,fingerprint,action):
             return journal.recover(generation,request_id,fingerprint,action)
     except OSError:
         raise AccessError("UNKNOWN_OUTCOME") from None
+    except AccessError as exc:
+        if str(exc)=="UNAVAILABLE":
+            raise AccessError("UNKNOWN_OUTCOME") from None
+        raise

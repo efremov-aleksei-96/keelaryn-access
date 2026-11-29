@@ -17,7 +17,7 @@ def main(argv=None, stdin=None, stdout=None):
         request = strict_json(raw)
         if set(request) != {"tool", "arguments"}:
             raise AccessError("INVALID")
-        ok, text = execute(scope, request["tool"], request["arguments"])
+        ok, text = execute(scope, request["tool"], request["arguments"], maintenance=True)
     except AccessError as exc:
         ok, text = response(False, str(exc))
     except Exception:

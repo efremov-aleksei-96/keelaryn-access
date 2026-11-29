@@ -113,3 +113,28 @@ class SyntheticWrite(unittest.TestCase):
             request(self.scope,self.gen,self.rid,"synthetic","../sample.md",digest(b"old"),"new")
         os.link(self.file,self.docs/"other.md")
         with self.assertRaises(AccessError):self.open_journal()
+
+    def test_pending_resync_failure_prevents_replace(self):
+        tx,raw=self.tx()
+        self.open_journal().begin(tx,raw)
+        with patch("keelaryn_access.write_core.os.fsync",side_effect=OSError("synthetic")):
+            with self.assertRaises(OSError):
+                self.open_journal().replace(tx,raw)
+        self.assertEqual(self.file.read_bytes(),b"old")
+        self.assertTrue((self.journal/"pending.json").exists())
+
+    def test_dispatch_maintenance_is_cli_only(self):
+        from keelaryn_access.interface import tools_for, execute
+        self.assertIn("replace_document",tools_for(self.scope))
+        self.assertNotIn("transaction_status",tools_for(self.scope))
+        self.assertIn("transaction_status",tools_for(self.scope,maintenance=True))
+        self.assertNotIn("replace_document",tools_for(self.scope.read))
+        self.assertFalse(execute(self.scope.read,"replace_document",{})[0])
+        self.assertFalse(execute(self.scope,"recover_transaction",{})[0])
+        self.assertTrue(execute(self.scope,"read_document",{"path":"sample.md"})[0])
+
+    def test_raw_content_cannot_disagree_with_request(self):
+        tx,raw=self.tx()
+        with self.assertRaisesRegex(AccessError,"^INVALID$"):
+            self.open_journal().replace(tx,b"other")
+        self.assertFalse((self.journal/"pending.json").exists())

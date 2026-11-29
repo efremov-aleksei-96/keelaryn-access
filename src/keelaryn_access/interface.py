@@ -15,8 +15,10 @@ MAX_RESPONSE = 96 * 1024
 MAX_WIRE_RESPONSE = 128 * 1024
 MAX_MESSAGES = 256
 SCHEMA = "keelaryn-access.read.v1"
+WRITE_SCHEMA = "keelaryn-access.synthetic-write.v1"
 CODES = frozenset({"INVALID", "INVALID_ENCODING", "DENIED", "UNSAFE",
-                   "LIMIT", "CHANGED", "UNAVAILABLE", "INTERNAL"})
+                   "LIMIT", "CHANGED", "UNAVAILABLE", "INTERNAL", "LOCKED", "BUSY",
+                   "CONFLICT", "STALE_GENERATION", "UNKNOWN_OUTCOME"})
 
 
 def _pairs(pairs):
@@ -100,8 +102,11 @@ def load_scope(config_path):
         finally:
             os.close(fd)
     config = strict_json(raw, MAX_CONFIG)
-    if (set(config) != {"schema", "root", "allow", "uid", "gid", "dir_mode", "file_mode"}
-            or config["schema"] != SCHEMA or type(config["allow"]) is not list
+    common = {"schema", "root", "allow", "uid", "gid", "dir_mode", "file_mode"}
+    write = config.get("schema")==WRITE_SCHEMA
+    extra = {"owner","journal","lock","lock_dev","lock_ino"} if write else set()
+    if (set(config) != common|extra
+            or config["schema"] not in (SCHEMA,WRITE_SCHEMA) or type(config["allow"]) is not list
             or config["dir_mode"] not in ("0700", "0750", "0755")
             or config["file_mode"] not in ("0600", "0640", "0644")):
         raise AccessError("INVALID")
@@ -110,7 +115,26 @@ def load_scope(config_path):
                   int(config["dir_mode"], 8), int(config["file_mode"], 8))
     with _root(scope):
         pass
-    return scope
+    if not write:
+        return scope
+    # Write authority cannot be supplied by an invoking-UID-owned config.
+    # Re-open through root-trusted ancestors, compare exact inode and bytes.
+    with _absolute_directory(parent,0) as directory:
+        pin=os.open(name,PATH,dir_fd=directory)
+        try:
+            st=os.fstat(pin)
+            if (st.st_uid!=0 or stat.S_IMODE(st.st_mode)!=0o644
+                    or _metadata(st)!=_metadata(before)
+                    or os.listxattr(f"/proc/self/fd/{pin}")
+                    or _read_regular(pin,st,MAX_CONFIG)!=raw):
+                raise AccessError("DENIED")
+            if _metadata(os.stat(name,dir_fd=directory,follow_symlinks=False))!=_metadata(st):
+                raise AccessError("CHANGED")
+        finally:
+            os.close(pin)
+    from .write_core import WriteScope
+    return WriteScope(scope,config["owner"],config["journal"],config["lock"],
+                      config["lock_dev"],config["lock_ino"])
 
 
 def _schema(properties, required=()):
@@ -148,16 +172,41 @@ def response(ok, value):
     return True, text
 
 
-def execute(scope, name, arguments):
-    if type(name) is not str or name not in TOOLS:
+def tools_for(scope, *, maintenance=False):
+    from .write_core import WriteScope, replace_document, transaction_status, recover_transaction
+    if type(scope) is not WriteScope:
+        return TOOLS
+    identifier={"type":"string","pattern":"^[0-9a-f]{32}$"}
+    sha={"type":"string","pattern":"^[0-9a-f]{64}$"}
+    props={"generation":identifier,"request_id":identifier,
+           "owner":{"type":"string","maxLength":64},
+           "path":{"type":"string","maxLength":320},
+           "expected_sha256":sha,"content":{"type":"string","maxLength":8192}}
+    tools={**TOOLS,"replace_document":("Replace an existing synthetic document under CAS.",
+           _schema(props,tuple(props)),replace_document)}
+    if maintenance:
+        tools["transaction_status"]=("Inspect one transaction.",
+            _schema({"request_id":identifier},("request_id",)),transaction_status)
+        recover={"generation":identifier,"request_id":identifier,"fingerprint":sha,
+                 "action":{"type":"string","enum":["finish","cancel"]}}
+        tools["recover_transaction"]=("Reconcile a pending synthetic transaction.",
+            _schema(recover,tuple(recover)),recover_transaction)
+    return tools
+
+
+def execute(scope, name, arguments, *, maintenance=False):
+    from .write_core import WriteScope
+    tools=tools_for(scope,maintenance=maintenance)
+    if type(name) is not str or name not in tools:
         return response(False, "DENIED")
-    _, schema, operation = TOOLS[name]
+    _, schema, operation = tools[name]
+    target=scope.read if type(scope) is WriteScope and name in TOOLS else scope
     if (type(arguments) is not dict
             or not set(schema["required"]).issubset(arguments)
             or not set(arguments).issubset(schema["properties"])):
         return response(False, "INVALID")
     try:
-        return response(True, operation(scope, **arguments))
+        return response(True, operation(target, **arguments))
     except AccessError as exc:
         return response(False, str(exc))
     except Exception:

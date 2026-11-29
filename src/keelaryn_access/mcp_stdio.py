@@ -7,7 +7,7 @@ import os
 import sys
 
 from .interface import (
-    TOOLS, MAX_MESSAGES, MAX_WIRE_RESPONSE, check_mcp_frame, execute,
+    tools_for, MAX_MESSAGES, MAX_WIRE_RESPONSE, check_mcp_frame, execute,
     load_scope, read_frame, startup_path, strict_json,
 )
 from .read_core import AccessError
@@ -82,7 +82,7 @@ async def serve(scope, wire_in, wire_out):
     async def list_tools(_ctx, _params):
         return types.ListToolsResult(tools=[
             types.Tool(name=name, description=description, input_schema=schema)
-            for name, (description, schema, _) in TOOLS.items()
+            for name, (description, schema, _) in tools_for(scope).items()
         ])
 
     async def call_tool(_ctx, params):
