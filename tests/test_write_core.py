@@ -390,3 +390,43 @@ class SyntheticWrite(unittest.TestCase):
                     observed=exercise(cut,after)
                     self.assertEqual(observed,baseline[:cut+1])
         print("G2_MUTATING_SYSCALL_BOUNDARIES",len(baseline),2*len(baseline))
+
+    def test_invoking_uid_cannot_grant_itself_write_authority(self):
+        from keelaryn_access.interface import load_scope, WRITE_SCHEMA
+        path=Path(self.temp.name)/"client-config.json"
+        path.write_bytes(encoded({"schema":WRITE_SCHEMA,"root":self.scope.read.root,
+            "allow":["sample.md"],"uid":os.geteuid(),"gid":os.getegid(),
+            "dir_mode":"0750","file_mode":"0640","owner":"synthetic",
+            "journal":self.scope.journal,"lock":self.scope.lock,
+            "lock_dev":self.scope.lock_dev,"lock_ino":self.scope.lock_ino}))
+        path.chmod(0o644)
+        self.assertNotEqual(path.stat().st_uid,0)
+        with self.assertRaises(AccessError):
+            load_scope(str(path))
+        self.assertEqual(self.file.read_bytes(),b"old")
+        self.assertFalse((self.journal/"pending.json").exists())
+
+    def test_corrupt_receipt_and_pending_lock_write_but_not_read(self):
+        from keelaryn_access.interface import execute
+        tx,raw=self.tx()
+        self.open_journal().replace(tx,raw)
+        path=self.receipts/(self.rid+".json")
+        good=path.read_bytes()
+        import json
+        altered=json.loads(good)
+        altered["fingerprint"]="0"*64
+        path.write_bytes(encoded(altered))
+        with self.assertRaisesRegex(AccessError,"^LOCKED$"):
+            self.open_journal()
+        self.assertEqual(path.read_bytes(),encoded(altered))
+        self.assertTrue(execute(self.scope,"read_document",{"path":"sample.md"})[0])
+        path.write_bytes(good)
+        next_tx,next_raw=self.tx("next","3"*32,digest(b"new"))
+        self.open_journal().begin(next_tx,next_raw)
+        pending=self.journal/"pending.json"
+        raw=pending.read_bytes()
+        pending.write_bytes(raw[:-1]+b',"generation":"'+self.gen.encode()+b'"}')
+        with self.assertRaisesRegex(AccessError,"^LOCKED$"):
+            self.open_journal()
+        self.assertTrue(execute(self.scope,"read_document",{"path":"sample.md"})[0])
+        self.assertEqual(self.file.read_bytes(),b"new")
