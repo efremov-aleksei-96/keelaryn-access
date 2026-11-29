@@ -361,6 +361,16 @@ class Lab:
                  self.python,"-B","-S",*args]
         return unit, argv
 
+    def expected_properties(self):
+        return (("DynamicUser","yes"),("ProtectHome","yes"),
+                ("ProtectSystem","strict"),("PrivateNetwork","yes"),
+                ("PrivateDevices","yes"),("NoNewPrivileges","yes"),
+                ("MemoryMax","268435456"),("TasksMax","32"))
+
+    def observe_payload(self, pid, uid, status):
+        readonly_mounts(root("cat", "/proc/"+pid+"/mountinfo").stdout.decode(),
+                        (self.fixture, self.stage/"src", self.stage/"deps"))
+
     def inspect_running(self, unit, process, argv):
         deadline = time.monotonic()+5
         while time.monotonic() < deadline:
@@ -374,16 +384,12 @@ class Lab:
                 if executable!=self.python or cmdline!=expected:
                     time.sleep(0.1)
                     continue
-                uid=process_identity(root("cat",prefix+"/status").stdout.decode(),
-                                     root("cat",prefix+"/environ").stdout,
+                status=root("cat",prefix+"/status").stdout.decode()
+                uid=process_identity(status,root("cat",prefix+"/environ").stdout,
                                      self.payload_env,os.geteuid())
-                for prop, expected in (("DynamicUser","yes"),("ProtectHome","yes"),
-                                       ("ProtectSystem","strict"),("PrivateNetwork","yes"),
-                                       ("PrivateDevices","yes"),("NoNewPrivileges","yes"),
-                                       ("MemoryMax","268435456"),("TasksMax","32")):
+                for prop, expected in self.expected_properties():
                     require(self.show(unit,prop)==expected, "unit property "+prop)
-                readonly_mounts(root("cat", "/proc/"+pid+"/mountinfo").stdout.decode(),
-                                (self.fixture, self.stage/"src", self.stage/"deps"))
+                self.observe_payload(pid,uid,status)
                 net = root("readlink", "/proc/"+pid+"/ns/net").stdout.decode().strip()
                 require(net and net != os.readlink("/proc/self/ns/net"), "payload network namespace")
                 require(self.show(unit,"MainPID")==pid and process.poll() is None,
@@ -513,9 +519,9 @@ def require_full_suite(result, expected):
 def run_full_suite():
     suite=unittest.defaultTestLoader.discover(str(REPO/"tests"))
     result=unittest.TextTestRunner(verbosity=2).run(suite)
-    # Explicit inventory: 11 core + 12 interface + 6 stream + 7 controls + 5 wire.
-    require_full_suite(result,41)
-    print("G1_FULL_REGRESSION_PASS 41/41")
+    # Explicit inventory: G1's 41 + G2's 20.
+    require_full_suite(result,61)
+    print("G2_FULL_REGRESSION_PASS 61/61")
 
 
 def main():
@@ -554,7 +560,15 @@ def main():
         lab.qualify()
     finally:
         lab.cleanup()
-    print("G1_DISPOSABLE_ISOLATION_PASS")
+    print("G1_READ_REGRESSION_ISOLATION_PASS")
+    from qualify_write import WriteLab
+    write_lab=WriteLab(site,expected,source)
+    try:
+        write_lab.setup()
+        write_lab.qualify()
+    finally:
+        write_lab.cleanup()
+    print("G2_DISPOSABLE_QUALIFICATION_PASS")
 
 
 if __name__=="__main__":

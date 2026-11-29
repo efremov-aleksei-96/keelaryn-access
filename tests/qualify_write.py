@@ -1,0 +1,315 @@
+"""G2 extension of the disposable hosted qualification; never run on VPS.
+
+The existing guarded entry point in qualify_disposable.py calls this class.
+No persistent account or service creation; fixed unused numeric test IDs.
+"""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import tempfile
+
+from qualify_disposable import (Lab, ENV, REPO, command, require, root,
+                                readonly_mounts, verify_payload, tree_identity)
+from test_mcp_wire import WireClient
+
+WRITER=45000
+GROUP=45001
+READER=45002
+GEN="a"*32
+OLD=b"initial synthetic write\n"
+HIDDEN=b"protected synthetic\n"
+
+# This code runs inside the actual transient service, not in the controller.
+PROBE=r"""
+import errno,json,os,socket,sys
+from pathlib import Path
+docs,journal,config,lock,hidden,src,deps,mode,dev,ino=sys.argv[1:]
+def denied(path,flags):
+    try: fd=os.open(path,flags)
+    except OSError as e: return e.errno in (errno.EACCES,errno.EPERM,errno.EROFS,errno.ENOENT)
+    else: os.close(fd);return False
+def no_socket(family):
+    try: s=socket.socket(family,socket.SOCK_STREAM)
+    except OSError as e: return e.errno in (errno.EPERM,errno.EACCES,errno.EAFNOSUPPORT)
+    else: s.close();return False
+def ro(path): return bool(os.statvfs(path).f_flag & os.ST_RDONLY)
+st=os.stat(lock)
+status=dict(l.split(":",1) for l in Path("/proc/self/status").read_text().splitlines() if ":" in l)
+checks={
+ "uid":os.geteuid()==(45000 if mode=="writer" else 45002),
+ "gid":os.getegid()==45001,
+ "capabilities":all(int(status[k].strip(),16)==0 for k in ("CapEff","CapBnd","CapPrm")),
+ "no_new_privs":status["NoNewPrivs"].strip()=="1",
+ "lock_inode":(st.st_dev,st.st_ino)==(int(dev),int(ino)),
+ "config_code_lock_ro":all(ro(p) for p in (config,lock,src,deps)),
+ "outside_denied":denied(hidden,os.O_RDONLY),
+ "config_write_denied":denied(config,os.O_WRONLY),
+ "lock_write_denied":denied(lock,os.O_WRONLY),
+ "ipv4_denied":no_socket(socket.AF_INET),
+ "ipv6_denied":no_socket(socket.AF_INET6),
+ "read_allowed":bool(Path(docs,"sample.md").read_bytes()),
+ "mount_policy":all(ro(p)==(mode=="reader") for p in (docs,journal)),
+}
+if mode=="reader":
+    checks["backup_write_denied"]=denied(Path(docs,"sample.md"),os.O_WRONLY)
+    checks["backup_journal_write_denied"]=denied(Path(journal,"generation.json"),os.O_WRONLY)
+    data=Path(docs,"sample.md").read_bytes()
+    receipts={p.name:json.loads(p.read_bytes()) for p in Path(journal,"receipts").iterdir()}
+    print(json.dumps({"document":data.decode(),"receipts":receipts}))
+else:
+    checks["writer_dac"]=os.access(docs,os.W_OK) and os.access(journal,os.W_OK)
+print(json.dumps(checks,sort_keys=True))
+raise SystemExit(0 if all(checks.values()) else 1)
+"""
+
+# Inject process death only in the test driver. No hooks in runtime code.
+CRASH=r"""
+import json,os,sys
+from keelaryn_access.interface import load_scope,execute
+config,cut,raw=sys.argv[1:]
+request=json.loads(raw)
+if cut=="unlink":
+    original=os.unlink
+    def die(name,*args,**kwargs):
+        out=original(name,*args,**kwargs)
+        if name=="pending.json":os._exit(77)
+        return out
+    os.unlink=die
+else:
+    original=os.replace
+    def die(src,dst,*args,**kwargs):
+        out=original(src,dst,*args,**kwargs)
+        if dst==cut:os._exit(77)
+        return out
+    os.replace=die
+execute(load_scope(config),"replace_document",request)
+raise SystemExit(78)
+"""
+
+
+class WriteLab(Lab):
+    def setup(self):
+        for kind,identity in (("passwd",WRITER),("passwd",READER),("group",GROUP)):
+            require(command(["getent",kind,str(identity)],check=False).returncode==2,
+                    "synthetic numeric identity already in use or not verifiable")
+        super().setup()
+        self.wdata=self.stage/"wdata"
+        self.coord=self.stage/"coord"
+        self.docs=self.wdata/"docs"
+        self.journal=self.wdata/"journal"
+        self.receipts=self.journal/"receipts"
+        self.config=self.wdata/"config.json"
+        self.lock=self.coord/"access.lock"
+        root("install","-d","-o","0","-g","0","-m","0755","--",self.wdata,self.coord)
+        root("install","-d","-o",WRITER,"-g",GROUP,"-m","0750","--",
+             self.docs,self.journal,self.receipts)
+        self.install(self.lock,b"",0,0,"0444")
+        lock=self.lock.stat()
+        self.lock_identity=(lock.st_dev,lock.st_ino)
+        self.install(self.docs/"sample.md",OLD,WRITER,GROUP,"0640")
+        self.install(self.journal/"generation.json",json.dumps({
+            "schema":"keelaryn-access.generation.v1","generation":GEN
+        }).encode(),WRITER,GROUP,"0640")
+        self.install(self.config,json.dumps({
+            "schema":"keelaryn-access.synthetic-write.v1","root":str(self.docs),
+            "allow":["sample.md"],"uid":WRITER,"gid":GROUP,"dir_mode":"0750",
+            "file_mode":"0640","owner":"synthetic","journal":str(self.journal),
+            "lock":str(self.lock),"lock_dev":lock.st_dev,"lock_ino":lock.st_ino
+        }).encode(),0,0,"0644")
+        self.fixed={p:tree_identity(p) for p in (self.stage/"src",self.stage/"deps",
+                                                self.fixture,self.private,self.coord)}
+        self.config_bytes=self.config.read_bytes()
+        self.reader=False
+
+    def install(self,path,raw,uid,gid,mode):
+        with tempfile.TemporaryDirectory(prefix="g2-input-") as tmp:
+            src=Path(tmp)/"fixture"
+            src.write_bytes(raw)
+            root("install","-o",uid,"-g",gid,"-m",mode,"--",src,path)
+            require(root("cat",path).stdout==raw,"fixture bytes")
+
+    def launch(self,*args,lifetime=45):
+        unit,argv=super().launch(*args,lifetime=lifetime)
+        argv.remove("--property=DynamicUser=yes")
+        index=argv.index("/usr/bin/env")
+        user=READER if self.reader else WRITER
+        props=["--property=User="+str(user),"--property=Group="+str(GROUP),
+               "--property=BindReadOnlyPaths="+str(self.coord)+" "+str(self.config)]
+        if self.reader:
+            props+=["--property=BindReadOnlyPaths="+str(self.docs)+" "+str(self.journal)]
+        else:
+            dirs=str(self.docs)+" "+str(self.journal)
+            props+=["--property=BindPaths="+dirs,"--property=ReadWritePaths="+dirs]
+        argv[index:index]=props
+        return unit,argv
+
+    def expected_properties(self):
+        return tuple((k,v) for k,v in super().expected_properties() if k!="DynamicUser")+(
+            ("DynamicUser","no"),("User",str(READER if self.reader else WRITER)),
+            ("Group",str(GROUP)))
+
+    def observe_payload(self,pid,uid,status):
+        require(uid==(READER if self.reader else WRITER),"actual writer/reader UID")
+        fields=dict(l.split(":",1) for l in status.splitlines() if ":" in l)
+        require(fields["Gid"].split()==[str(GROUP)]*4,"actual group identity")
+        require(set(fields["Groups"].split())<={str(GROUP)},"unexpected supplementary group")
+        mounts=root("cat","/proc/"+pid+"/mountinfo").stdout.decode()
+        ro=(self.fixture,self.stage/"src",self.stage/"deps",self.coord,self.config)
+        readonly_mounts(mounts,ro+((self.docs,self.journal) if self.reader else ()))
+        if not self.reader:
+            for path in (self.docs,self.journal):
+                rows=[l.split() for l in mounts.splitlines() if l.split()[4]==str(path)]
+                require(len(rows)==1 and "rw" in rows[0][5].split(","),"actual writable bind")
+        output=root("stat","-Lc","%d %i","/proc/"+pid+"/root"+str(self.lock)).stdout
+        require(tuple(map(int,output.split()))==self.lock_identity,"actual shared lock inode")
+
+    def document(self):
+        raw=root("cat",self.docs/"sample.md").stdout
+        st=(self.docs/"sample.md").stat()
+        require(st.st_uid==WRITER and st.st_gid==GROUP and
+                stat.S_IMODE(st.st_mode)==0o640 and st.st_nlink==1,"published metadata")
+        return raw,st.st_ino
+
+    def request(self,i,content):
+        return {"generation":GEN,"request_id":format(i,"032x"),"owner":"synthetic",
+                "path":"sample.md","expected_sha256":hashlib.sha256(self.document()[0]).hexdigest(),
+                "content":content}
+
+    def receipt(self,value,request,result):
+        require(value["ok"] is True,"write unexpectedly denied")
+        receipt=value["result"]["receipt"]
+        require(receipt["request_id"]==request["request_id"] and receipt["result"]==result
+                and receipt["owner"]=="synthetic" and receipt["path"]=="sample.md"
+                and receipt["old_sha256"]==request["expected_sha256"]
+                and receipt["new_sha256"]==hashlib.sha256(request["content"].encode()).hexdigest(),
+                "receipt independent expectation")
+        expected=request["expected_sha256"] if result=="cancelled" else receipt["new_sha256"]
+        require(value["result"]["current_sha256"]==expected,"current hash")
+        return receipt
+
+    def probe(self,reader=False):
+        self.reader=reader
+        try:
+            _,argv=self.launch("-c",PROBE,str(self.docs),str(self.journal),str(self.config),
+                               str(self.lock),str(self.private/"hidden.md"),str(self.stage/"src"),
+                               str(self.stage/"deps"),"reader" if reader else "writer",
+                               *map(str,self.lock_identity))
+            rows=[json.loads(l) for l in command(argv,timeout=25).stdout.splitlines()]
+            required={"uid","gid","capabilities","no_new_privs","lock_inode","config_code_lock_ro",
+                      "outside_denied","config_write_denied","lock_write_denied","ipv4_denied",
+                      "ipv6_denied","read_allowed","mount_policy"}
+            required |= {"backup_write_denied","backup_journal_write_denied"} if reader else {"writer_dac"}
+            require(len(rows)==(2 if reader else 1) and set(rows[-1])==required
+                    and all(v is True for v in rows[-1].values()),"G2 independent OS probe")
+            print(json.dumps({"g2_reader_probe" if reader else "g2_writer_probe":rows[-1]}))
+            return rows[0] if reader else None
+        finally:
+            self.reader=False
+
+    def crash(self,cut,request):
+        _,argv=self.launch("-c",CRASH,str(self.config),cut,json.dumps(request))
+        result=command(argv,check=False,timeout=25)
+        require(result.returncode==77 and result.stdout==b"","crash point not reached")
+
+    def status(self,request):
+        out=self.cli("transaction_status",{"request_id":request["request_id"]})
+        require(out["ok"] is True,"status failed")
+        return out["result"]
+
+    def recover(self,request,action):
+        pending=self.status(request)["pending"]
+        require(pending is not None and pending["request_id"]==request["request_id"],
+                "expected pending absent")
+        return self.cli("recover_transaction",{"generation":GEN,
+                        "request_id":request["request_id"],"fingerprint":pending["fingerprint"],
+                        "action":action})
+
+    def qualify(self):
+        self.probe()
+        first=self.request(1,"CLI synthetic\n")
+        a=self.cli("replace_document",first)
+        self.receipt(a,first,"committed")
+        require(self.document()[0]==first["content"].encode(),"CLI document bytes")
+        unit,argv=self.launch("-m","keelaryn_access.mcp_stdio","--config",str(self.config))
+        client=WireClient(argv,ENV,REPO)
+        try:
+            self.inspect_running(unit,client.proc,argv)
+            client.initialize()
+            tools=client.request("tools/list",{})["result"]["tools"]
+            require(len(tools)==4 and {t["name"] for t in tools}=={
+                "list_documents","read_document","search_documents","replace_document"},
+                "MCP tool surface")
+            def call(name,args):
+                result=client.tool(name,args)["result"]
+                require(len(result["content"])==1,"MCP result shape")
+                value=json.loads(result["content"][0]["text"])
+                require(result.get("isError",False) is (not value["ok"]),"MCP error flag")
+                return value
+            inode=self.document()[1]
+            require(call("replace_document",first)==a and self.document()[1]==inode,
+                    "cross-adapter idempotence")
+            second=self.request(2,"MCP synthetic\n")
+            b=call("replace_document",second)
+            self.receipt(b,second,"committed")
+            require(self.cli("replace_document",second)==b,"MCP/CLI receipt equality")
+            for update,error in (({"owner":"foreign"},"DENIED"),
+                                 ({"path":"../private/hidden.md"},"INVALID"),
+                                 ({"expected_sha256":"0"*64},"CHANGED"),
+                                 ({"generation":"b"*32},"STALE_GENERATION")):
+                bad={**self.request(3,"denied"),**update}
+                require(call("replace_document",bad)=={"ok":False,"error":error},
+                        "independent write denial")
+            require(self.document()[0]==second["content"].encode(),"denial mutated data")
+            client.close(require_success=True)
+        finally:
+            client.close()
+        # Independent competing process holds the same root-owned inode.
+        fd=os.open(self.lock,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            busy=self.request(3,"blocked")
+            require(self.cli("replace_document",busy)=={"ok":False,"error":"BUSY"},
+                    "common lock not enforced")
+            require(self.document()[0]==second["content"].encode(),"busy mutated data")
+        finally:
+            os.close(fd)
+        # Real process death after each publication; reconcile via public CLI.
+        for i,cut in enumerate(("pending.json","sample.md","receipt","unlink"),4):
+            req=self.request(i,"crash stage "+str(i)+"\n")
+            self.crash(req["request_id"]+".json" if cut=="receipt" else cut,req)
+            if cut=="pending.json":
+                require(self.document()[0]!=req["content"].encode(),"premature write")
+                out=self.cli("replace_document",req)
+            elif cut=="unlink":
+                out=self.cli("replace_document",req)
+            else:
+                inode=self.document()[1]
+                out=self.recover(req,"finish")
+                require(self.document()[1]==inode,"recovery rewrote document")
+            self.receipt(out,req,"committed")
+            require(self.status(req)["pending"] is None,"pending not cleared")
+        cancelled=self.request(8,"must not publish")
+        before=self.document()
+        self.crash("pending.json",cancelled)
+        self.receipt(self.recover(cancelled,"cancel"),cancelled,"cancelled")
+        require(self.document()==before,"cancel modified document")
+        same=self.request(9,before[0].decode())
+        self.receipt(self.cli("replace_document",same),same,"unchanged")
+        require(self.document()==before,"no-change modified inode")
+        backup=self.probe(reader=True)
+        require(backup["document"]==before[0].decode() and
+                set(backup["receipts"])=={format(i,"032x")+".json" for i in (1,2,4,5,6,7,8,9)},
+                "independent backup visibility")
+        require(backup["receipts"][cancelled["request_id"]+".json"]["result"]=="cancelled",
+                "backup cancellation receipt")
+        require(self.config.read_bytes()==self.config_bytes,"trusted config drift")
+        require(all(tree_identity(p)==h for p,h in self.fixed.items()),"protected/source drift")
+        verify_payload(self.stage/"src",self.source)
+        verify_payload(self.stage/"deps",self.expected)
+        print(json.dumps({"g2_cross_adapter":True,"g2_lock_contention":True,
+                          "g2_process_death_cuts":4,"g2_cancel_nochange":True,
+                          "g2_backup_visibility":True,"g2_protected_unchanged":True}))
