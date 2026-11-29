@@ -126,3 +126,20 @@ class QualificationControls(unittest.TestCase):
                     result(wasSuccessful=lambda:False)):
             with self.assertRaises(RuntimeError):
                 require_full_suite(bad,41)
+
+    def test_g2_mount_validator_rejects_ro_missing_and_ambiguous(self):
+        from qualify_write import writable_mounts
+        row="1 0 0:1 / /var/lib/synthetic rw - ext4 disk rw\n"
+        writable_mounts(row,("/var/lib/synthetic",))
+        for bad in ("",row+row,row.replace("synthetic rw","synthetic ro")):
+            with self.assertRaises(RuntimeError):
+                writable_mounts(bad,("/var/lib/synthetic",))
+
+    def test_g2_metadata_validator_rejects_wrong_identity(self):
+        from qualify_write import document_metadata
+        self.assertEqual(document_metadata(b"45000 45001 640 1 42 10\n"),(42,10))
+        for bad in (b"0 45001 640 1 42 10",b"45000 0 640 1 42 10",
+                    b"45000 45001 644 1 42 10",b"45000 45001 640 2 42 10",
+                    b"45000 45001 640 1 0 10",b"malformed"):
+            with self.assertRaises(RuntimeError):
+                document_metadata(bad)

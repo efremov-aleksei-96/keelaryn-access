@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import re
 import subprocess
 import tempfile
 
@@ -59,7 +60,9 @@ if mode=="reader":
     checks["backup_journal_write_denied"]=denied(Path(journal,"generation.json"),os.O_WRONLY)
     data=Path(docs,"sample.md").read_bytes()
     receipts={p.name:json.loads(p.read_bytes()) for p in Path(journal,"receipts").iterdir()}
-    print(json.dumps({"document":data.decode(),"receipts":receipts}))
+    generation=json.loads(Path(journal,"generation.json").read_bytes())
+    print(json.dumps({"document":data.decode(),"receipts":receipts,
+                      "generation":generation,"pending":Path(journal,"pending.json").exists()}))
 else:
     checks["writer_dac"]=os.access(docs,os.W_OK) and os.access(journal,os.W_OK)
 print(json.dumps(checks,sort_keys=True))
@@ -91,12 +94,36 @@ raise SystemExit(78)
 """
 
 
+def writable_mounts(raw, paths):
+    for path in paths:
+        rows=[l.split() for l in raw.splitlines() if len(l.split())>6
+              and l.split()[4]==str(path)]
+        require(len(rows)==1 and "rw" in rows[0][5].split(",")
+                and "-" in rows[0], "actual writable bind")
+
+
+def document_metadata(raw):
+    fields=raw.decode("ascii").split()
+    require(len(fields)==6 and all(re.fullmatch(r"[0-9]+",x) for x in fields),
+            "document stat format")
+    uid,gid,mode,links,inode,size=map(int,fields)
+    require((uid,gid,mode,links)==(WRITER,GROUP,640,1) and inode>0 and size>=0,
+            "published metadata")
+    return inode,size
+
+
 class WriteLab(Lab):
+    # /run is normally tmpfs; write qualification requires a disk-backed FS.
+    stage_parent=Path("/var/lib")
+
     def setup(self):
         for kind,identity in (("passwd",WRITER),("passwd",READER),("group",GROUP)):
             require(command(["getent",kind,str(identity)],check=False).returncode==2,
                     "synthetic numeric identity already in use or not verifiable")
         super().setup()
+        fs=command(["findmnt","-n","-o","FSTYPE","-T",str(self.stage)]).stdout.decode().strip()
+        require(fs in ("ext4","xfs"),"disk-backed local qualification filesystem required")
+        print(json.dumps({"g2_filesystem":fs}))
         self.wdata=self.stage/"wdata"
         self.coord=self.stage/"coord"
         self.docs=self.wdata/"docs"
@@ -137,12 +164,13 @@ class WriteLab(Lab):
         argv.remove("--property=DynamicUser=yes")
         index=argv.index("/usr/bin/env")
         user=READER if self.reader else WRITER
-        props=["--property=User="+str(user),"--property=Group="+str(GROUP),
-               "--property=BindReadOnlyPaths="+str(self.coord)+" "+str(self.config)]
+        props=["--property=User="+str(user),"--property=Group="+str(GROUP)]
+        bind=next(i for i,a in enumerate(argv) if a.startswith("--property=BindReadOnlyPaths="))
+        argv[bind]+=" "+str(self.coord)+" "+str(self.config)
+        dirs=str(self.docs)+" "+str(self.journal)
         if self.reader:
-            props+=["--property=BindReadOnlyPaths="+str(self.docs)+" "+str(self.journal)]
+            argv[bind]+=" "+dirs
         else:
-            dirs=str(self.docs)+" "+str(self.journal)
             props+=["--property=BindPaths="+dirs,"--property=ReadWritePaths="+dirs]
         argv[index:index]=props
         return unit,argv
@@ -161,18 +189,16 @@ class WriteLab(Lab):
         ro=(self.fixture,self.stage/"src",self.stage/"deps",self.coord,self.config)
         readonly_mounts(mounts,ro+((self.docs,self.journal) if self.reader else ()))
         if not self.reader:
-            for path in (self.docs,self.journal):
-                rows=[l.split() for l in mounts.splitlines() if l.split()[4]==str(path)]
-                require(len(rows)==1 and "rw" in rows[0][5].split(","),"actual writable bind")
+            writable_mounts(mounts,(self.docs,self.journal))
         output=root("stat","-Lc","%d %i","/proc/"+pid+"/root"+str(self.lock)).stdout
         require(tuple(map(int,output.split()))==self.lock_identity,"actual shared lock inode")
 
     def document(self):
         raw=root("cat",self.docs/"sample.md").stdout
-        st=(self.docs/"sample.md").stat()
-        require(st.st_uid==WRITER and st.st_gid==GROUP and
-                stat.S_IMODE(st.st_mode)==0o640 and st.st_nlink==1,"published metadata")
-        return raw,st.st_ino
+        inode,size=document_metadata(root("stat","-c","%u %g %a %h %i %s",
+                                           self.docs/"sample.md").stdout)
+        require(len(raw)==size,"document size mismatch")
+        return raw,inode
 
     def request(self,i,content):
         return {"generation":GEN,"request_id":format(i,"032x"),"owner":"synthetic",
@@ -302,7 +328,9 @@ class WriteLab(Lab):
         require(self.document()==before,"no-change modified inode")
         backup=self.probe(reader=True)
         require(backup["document"]==before[0].decode() and
-                set(backup["receipts"])=={format(i,"032x")+".json" for i in (1,2,4,5,6,7,8,9)},
+                backup["generation"]=={"schema":"keelaryn-access.generation.v1","generation":GEN}
+                and backup["pending"] is False
+                and set(backup["receipts"])=={format(i,"032x")+".json" for i in (1,2,4,5,6,7,8,9)},
                 "independent backup visibility")
         require(backup["receipts"][cancelled["request_id"]+".json"]["result"]=="cancelled",
                 "backup cancellation receipt")

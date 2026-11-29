@@ -275,11 +275,13 @@ raise SystemExit(0 if all(checks.values()) else 1)
 
 
 class Lab:
+    stage_parent = Path("/run")
+
     def __init__(self, site, expected, source):
         self.site = site
         self.expected = expected
         self.source = source
-        self.stage = Path("/run") / ("ag1-" + uuid.uuid4().hex[:16])
+        self.stage = self.stage_parent / ("ag1-" + uuid.uuid4().hex[:16])
         self.fixture = self.stage / "fixture"
         self.docs = self.fixture / "docs"
         self.config = self.fixture / "config.json"
@@ -396,7 +398,7 @@ class Lab:
                         "payload identity drift")
                 print(json.dumps({"observed_nonroot_unit":unit,"uid":uid,
                                   "actual_interpreter":True,"exact_environment":True,
-                                  "readonly_mounts":True,"separate_network":True}))
+                                  "mount_policy":True,"separate_network":True}))
                 return
             time.sleep(0.1)
         raise RuntimeError("no independently observed payload")
@@ -500,7 +502,8 @@ class Lab:
                         and self.show(unit,"ActiveState")=="inactive","unit cleanup not proven")
         if self.owned:
             st=self.stage.lstat()
-            require(self.stage.parent==Path("/run") and
+            require(self.stage.parent==self.stage_parent and
+                    self.stage_parent in (Path("/run"),Path("/var/lib")) and
                     re.fullmatch(r"ag1-[a-f0-9]{16}",self.stage.name) and
                     stat.S_ISDIR(st.st_mode) and st.st_uid==0 and
                     (st.st_dev,st.st_ino)==self.stage_identity and
@@ -519,9 +522,9 @@ def require_full_suite(result, expected):
 def run_full_suite():
     suite=unittest.defaultTestLoader.discover(str(REPO/"tests"))
     result=unittest.TextTestRunner(verbosity=2).run(suite)
-    # Explicit inventory: G1's 41 + G2's 20.
-    require_full_suite(result,61)
-    print("G2_FULL_REGRESSION_PASS 61/61")
+    # Explicit inventory: G1's 41 + G2's 20 + 2 qualification controls.
+    require_full_suite(result,63)
+    print("G2_FULL_REGRESSION_PASS 63/63")
 
 
 def main():
