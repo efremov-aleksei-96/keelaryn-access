@@ -26,7 +26,7 @@ HIDDEN=b"protected synthetic\n"
 
 # This code runs inside the actual transient service, not in the controller.
 PROBE=r"""
-import errno,json,os,socket,sys
+import errno,fcntl,json,os,socket,sys
 from pathlib import Path
 docs,journal,config,lock,hidden,src,deps,mode,dev,ino=sys.argv[1:]
 def denied(path,flags):
@@ -50,6 +50,7 @@ checks={
  "outside_denied":denied(hidden,os.O_RDONLY),
  "config_write_denied":denied(config,os.O_WRONLY),
  "lock_write_denied":denied(lock,os.O_WRONLY),
+ "outside_write_denied":denied(Path(config).parent/"outside.md",os.O_WRONLY),
  "ipv4_denied":no_socket(socket.AF_INET),
  "ipv6_denied":no_socket(socket.AF_INET6),
  "read_allowed":bool(Path(docs,"sample.md").read_bytes()),
@@ -58,11 +59,17 @@ checks={
 if mode=="reader":
     checks["backup_write_denied"]=denied(Path(docs,"sample.md"),os.O_WRONLY)
     checks["backup_journal_write_denied"]=denied(Path(journal,"generation.json"),os.O_WRONLY)
-    data=Path(docs,"sample.md").read_bytes()
-    receipts={p.name:json.loads(p.read_bytes()) for p in Path(journal,"receipts").iterdir()}
-    generation=json.loads(Path(journal,"generation.json").read_bytes())
-    print(json.dumps({"document":data.decode(),"receipts":receipts,
-                      "generation":generation,"pending":Path(journal,"pending.json").exists()}))
+    fd=os.open(lock,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
+    try:
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        checks["backup_lock_acquired"]=True
+        data=Path(docs,"sample.md").read_bytes()
+        receipts={p.name:json.loads(p.read_bytes()) for p in Path(journal,"receipts").iterdir()}
+        generation=json.loads(Path(journal,"generation.json").read_bytes())
+        print(json.dumps({"document":data.decode(),"receipts":receipts,
+                          "generation":generation,"pending":Path(journal,"pending.json").exists()}))
+    finally:
+        os.close(fd)
 else:
     checks["writer_dac"]=os.access(docs,os.W_OK) and os.access(journal,os.W_OK)
 print(json.dumps(checks,sort_keys=True))
@@ -138,6 +145,8 @@ class WriteLab(Lab):
         lock=self.lock.stat()
         self.lock_identity=(lock.st_dev,lock.st_ino)
         self.install(self.docs/"sample.md",OLD,WRITER,GROUP,"0640")
+        self.outside=self.wdata/"outside.md"
+        self.install(self.outside,b"outside synthetic\n",0,0,"0666")
         self.install(self.journal/"generation.json",json.dumps({
             "schema":"keelaryn-access.generation.v1","generation":GEN
         }).encode(),WRITER,GROUP,"0640")
@@ -150,6 +159,7 @@ class WriteLab(Lab):
         self.fixed={p:tree_identity(p) for p in (self.stage/"src",self.stage/"deps",
                                                 self.fixture,self.private,self.coord)}
         self.config_bytes=self.config.read_bytes()
+        self.outside_bytes=self.outside.read_bytes()
         self.reader=False
 
     def install(self,path,raw,uid,gid,mode):
@@ -236,9 +246,9 @@ class WriteLab(Lab):
                                *map(str,self.lock_identity))
             rows=[json.loads(l) for l in command(argv,timeout=25).stdout.splitlines()]
             required={"uid","gid","capabilities","no_new_privs","lock_inode","config_code_lock_ro",
-                      "outside_denied","config_write_denied","lock_write_denied","ipv4_denied",
+                      "outside_denied","config_write_denied","lock_write_denied","outside_write_denied","ipv4_denied",
                       "ipv6_denied","read_allowed","mount_policy"}
-            required |= {"backup_write_denied","backup_journal_write_denied"} if reader else {"writer_dac"}
+            required |= {"backup_write_denied","backup_journal_write_denied","backup_lock_acquired"} if reader else {"writer_dac"}
             require(len(rows)==(2 if reader else 1) and set(rows[-1])==required
                     and all(v is True for v in rows[-1].values()),"G2 independent OS probe")
             print(json.dumps({"g2_reader_probe" if reader else "g2_writer_probe":rows[-1]}))
@@ -349,7 +359,8 @@ class WriteLab(Lab):
                 "independent backup visibility")
         require(backup["receipts"][cancelled["request_id"]+".json"]["result"]=="cancelled",
                 "backup cancellation receipt")
-        require(self.config.read_bytes()==self.config_bytes,"trusted config drift")
+        require(self.config.read_bytes()==self.config_bytes and
+                self.outside.read_bytes()==self.outside_bytes,"trusted config/outside drift")
         require(all(tree_identity(p)==h for p,h in self.fixed.items()),"protected/source drift")
         verify_payload(self.stage/"src",self.source)
         verify_payload(self.stage/"deps",self.expected)

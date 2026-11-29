@@ -313,3 +313,80 @@ class SyntheticWrite(unittest.TestCase):
         row,data=self.tx("old",format(100,"032x"))
         self.assertEqual(self.open_journal().replace(row,data)["receipt"]["result"],"unchanged")
         self.assertFalse((self.journal/"pending.json").exists())
+
+    def test_all_mutating_syscall_boundaries_reconcile(self):
+        """Systematically fail before/after each event of a successful replace."""
+        from contextlib import ExitStack
+        names=("open","write","fchmod","fsync","replace","unlink")
+        originals={name:getattr(os,name) for name in names}
+
+        def exercise(cut=None,after=False):
+            fixture=type(self)("test_replace_and_repeat")
+            try:
+                fixture.setUp()
+                tx,raw=fixture.tx()
+                events=[]
+                def wrapper(name):
+                    def invoke(*args,**kwargs):
+                        mutation=name!="open" or bool(args[1]&os.O_CREAT)
+                        if not mutation:
+                            return originals[name](*args,**kwargs)
+                        index=len(events)
+                        events.append(name)
+                        if index==cut and not after:
+                            raise OSError(errno.EIO,"synthetic before syscall")
+                        result=originals[name](*args,**kwargs)
+                        if index==cut and after:
+                            if name=="open":
+                                os.close(result)
+                            raise OSError(errno.EIO,"synthetic after syscall")
+                        return result
+                    return invoke
+                with ExitStack() as stack:
+                    for name in names:
+                        stack.enter_context(patch("keelaryn_access.write_core.os."+name,
+                                                  side_effect=wrapper(name)))
+                    if cut is None:
+                        fixture.open_journal().replace(tx,raw)
+                    else:
+                        with self.assertRaises(OSError):
+                            fixture.open_journal().replace(tx,raw)
+                self.assertIn(fixture.file.read_bytes(),(b"old",b"new"))
+                pending=fixture.journal/"pending.json"
+                orphan=fixture.journal/PENDING_TMP
+                receipt=fixture.receipts/(fixture.rid+".json")
+                prior_inode=fixture.file.stat().st_ino
+                prior_receipt=receipt.read_bytes() if receipt.exists() else None
+                if orphan.exists() and not pending.exists():
+                    self.assertEqual(fixture.file.read_bytes(),b"old")
+                    self.assertFalse(receipt.exists())
+                    with self.assertRaisesRegex(AccessError,"^LOCKED$"):
+                        fixture.open_journal()
+                    self.assertTrue(orphan.exists())
+                else:
+                    already_new=fixture.file.read_bytes()==b"new"
+                    if already_new and prior_receipt is None:
+                        self.assertTrue(pending.exists())
+                    out=fixture.open_journal().replace(tx,raw)
+                    self.assertEqual(out["receipt"]["result"],"committed")
+                    self.assertEqual(fixture.file.read_bytes(),b"new")
+                    self.assertFalse(pending.exists())
+                    self.assertFalse((fixture.docs/DATA_TMP).exists())
+                    self.assertFalse((fixture.receipts/RECEIPT_TMP).exists())
+                    self.assertEqual(list(fixture.receipts.iterdir()),[receipt])
+                    if already_new:
+                        self.assertEqual(fixture.file.stat().st_ino,prior_inode)
+                    if prior_receipt is not None:
+                        self.assertEqual(receipt.read_bytes(),prior_receipt)
+                return events
+            finally:
+                fixture.doCleanups()
+
+        baseline=exercise()
+        self.assertTrue(set(names)<=set(baseline))
+        for cut,name in enumerate(baseline):
+            for after in (False,True):
+                with self.subTest(cut=cut,syscall=name,after=after):
+                    observed=exercise(cut,after)
+                    self.assertEqual(observed,baseline[:cut+1])
+        print("G2_MUTATING_SYSCALL_BOUNDARIES",len(baseline),2*len(baseline))
