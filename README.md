@@ -57,7 +57,15 @@ Do not install third-party packages on the operational host. Source execution on
 
 ## OS isolation and qualification boundary
 
-Before G1 PASS, qualify both adapters using the same fixed launcher on a disposable Linux VM with root-owned synthetic data/config bound read-only outside hidden home, non-root UID, empty capabilities, NoNewPrivileges=yes, ProtectHome=yes, ProtectSystem=strict, PrivateTmp/PrivateDevices/PrivateNetwork=yes, AF_UNIX-only sockets, bounded memory/tasks/lifetime and clean environment. Independently observe actual UID/capabilities/NoNewPrivs, read-only mount, failed data write and read of separate protected fixture, failed AF_INET/AF_INET6 creation, process timeout/cleanup and unchanged data. Compare actual CLI and MCP results and errors. No production data, credentials, persistent unit or B2 changes. Exact launcher and independent OS qualification tests remain a required pending work item; no static G1 CLEAN or main qualification admission yet.
+Before G1 PASS, qualify both adapters using the same fixed launcher on a disposable Linux VM with root-owned synthetic data/config bound read-only outside hidden home, non-root UID, empty capabilities, NoNewPrivileges=yes, ProtectHome=yes, ProtectSystem=strict, PrivateTmp/PrivateDevices/PrivateNetwork=yes, AF_UNIX-only sockets, bounded memory/tasks/lifetime and clean environment. Independently observe actual UID/capabilities/NoNewPrivs, read-only mount, failed data write and read of separate protected fixture, failed AF_INET/AF_INET6 creation, process timeout/cleanup and unchanged data. Compare actual CLI and MCP results and errors. No production data, credentials, persistent unit or B2 changes. The candidate launcher and independent qualification harness are in tests/qualify_disposable.py. It refuses non-hosted or non-explicit execution and uses only uniquely named temporary fixture directories and transient units on a disposable GitHub-hosted VM. Do not run it on the operational host. No main qualification has been executed.
+
+After the clean-venv regression suite and static admission, run the main isolation qualification on the disposable hosted runner:
+
+```sh
+PYTHONPATH=src .venv/bin/python -B tests/qualify_disposable.py --disposable
+```
+
+The test requires a real independent probe plus actual CLI/MCP operations under the same launcher, checks explicit timeout and fixture identity, and reports PASS only after cleanup. Its guard is not independent host attestation; the runner must genuinely be disposable. No automatic CI workflow is enabled.
 
 ## Origin
 

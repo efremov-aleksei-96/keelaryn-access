@@ -81,29 +81,35 @@ async def serve(scope, wire_in, wire_out):
 def main(argv=None):
     """Standalone process only; no application or SDK output on raw stdout."""
     argv = sys.argv[1:] if argv is None else argv
-    wire_in = wire_out = None
+    wire_in = wire_out = diagnostic = None
     try:
         scope = load_scope(startup_path(argv))
         if (importlib.metadata.version("mcp") != "2.3.0"
                 or importlib.metadata.version("mcp-types") != "2.3.0"
                 or importlib.metadata.version("anyio") != "4.16.0"):
             raise AccessError("UNAVAILABLE")
-        # Explicit SDK streams skip its default fd diversion; own the
-        # descriptors in this dedicated process before importing the SDK.
+        # Explicit SDK streams skip its default fd diversion. No third-party
+        # stdout/stderr can leak a request or document onto either public stream.
+        diagnostic = os.fdopen(os.dup(2), "wb", buffering=0)
         wire_in = os.fdopen(os.dup(0), "rb")
-        wire_out = os.fdopen(os.dup(1), "wb")
-        with open(os.devnull, "rb") as null:
-            os.dup2(null.fileno(), 0)
-        os.dup2(2, 1)
+        wire_out = os.fdopen(os.dup(1), "wb", buffering=0)
+        with open(os.devnull, "rb") as null_in, open(os.devnull, "wb") as null_out:
+            os.dup2(null_in.fileno(), 0)
+            os.dup2(null_out.fileno(), 1)
+            os.dup2(null_out.fileno(), 2)
         logging.disable(logging.CRITICAL)
         import anyio
         anyio.run(serve, scope, wire_in, wire_out)
         return 0
     except Exception:
-        print("ACCESS_STDIO_REJECTED", file=sys.stderr)
+        with contextlib.suppress(OSError):
+            if diagnostic is None:
+                os.write(2, b"ACCESS_STDIO_REJECTED\n")
+            else:
+                diagnostic.write(b"ACCESS_STDIO_REJECTED\n")
         return 1
     finally:
-        for stream in (wire_in, wire_out):
+        for stream in (wire_in, wire_out, diagnostic):
             if stream is not None:
                 with contextlib.suppress(OSError):
                     stream.close()

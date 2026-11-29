@@ -18,8 +18,12 @@ class WireClient:
                                      stdout=subprocess.PIPE, stderr=self.err, bufsize=0)
         self.pending = b""
         self.counter = 0
+        self.closed = False
 
     def close(self, require_success=False):
+        if self.closed:
+            return
+        self.closed = True
         try:
             if self.proc.stdin and not self.proc.stdin.closed:
                 self.proc.stdin.close()
@@ -33,6 +37,9 @@ class WireClient:
                 return
             if require_success and code != 0:
                 raise AssertionError("MCP shutdown failed")
+            if require_success and (self.pending or not select.select([self.proc.stdout], [], [], 2)[0]
+                                    or os.read(self.proc.stdout.fileno(), 1)):
+                raise AssertionError("unexpected output after shutdown")
         finally:
             if self.proc.stdout:
                 self.proc.stdout.close()
@@ -133,18 +140,22 @@ class MCPWire(Fixture):
         c.close(require_success=True)
 
     def test_malformed_and_oversized_input_fail_closed(self):
-        # A successful handshake in the positive tests is mandatory;
-        # missing SDK cannot be accepted as evidence for these negatives.
         for raw in (b"x"*(MAX_FRAME+1)+b"\n", b"\xff\n",
                     b'{"jsonrpc":"2.0","method":"x","method":"y"}\n',
                     b'{"jsonrpc":"2.0"'):
             with self.subTest(size=len(raw)):
-                r = subprocess.run(self.command("keelaryn_access.mcp_stdio"),
-                                   env=self.child_env(), cwd=self.top, input=raw,
-                                   capture_output=True, timeout=12)
-                self.assertNotEqual(r.returncode, 0)
-                self.assertEqual(r.stdout, b"")
-                self.assertNotIn(str(self.top).encode(), r.stderr)
+                # Establish a real session first; startup failure cannot pass.
+                c = self.client()
+                self.assertEqual(c.proc.stdin.write(raw), len(raw))
+                c.proc.stdin.close()
+                code = c.proc.wait(timeout=12)
+                self.assertNotEqual(code, 0)
+                self.assertFalse(c.pending)
+                self.assertTrue(select.select([c.proc.stdout], [], [], 2)[0])
+                self.assertEqual(os.read(c.proc.stdout.fileno(), 1), b"")
+                c.err.seek(0)
+                self.assertEqual(c.err.read(4096), b"ACCESS_STDIO_REJECTED\n")
+                c.close()
 
     def test_maximum_escaped_page(self):
         self.sample.write_bytes(b"\x00"*(12*1024))
