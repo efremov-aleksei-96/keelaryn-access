@@ -332,6 +332,9 @@ class WriteLab(Lab):
         cancelled=self.request(8,"must not publish")
         before=self.document()
         self.crash("pending.json",cancelled)
+        lost=self.cli("transaction_status",{})
+        require(lost["ok"] is True and lost["result"]["pending"]["request_id"]==cancelled["request_id"],
+                "lost-request status discovery")
         self.receipt(self.recover(cancelled,"cancel"),cancelled,"cancelled")
         require(self.document()==before,"cancel modified document")
         same=self.request(9,before[0].decode())

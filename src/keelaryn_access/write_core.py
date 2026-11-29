@@ -70,7 +70,8 @@ class WriteScope:
                 "DENIED")
         require(matches(OWNER, self.owner), "INVALID")
         # Initial G2 candidate intentionally supports one dedicated flat scope.
-        require(all(len(_parts(p)) == 1 for p in self.read.allow), "INVALID")
+        require(all(len(_parts(p)) == 1 and p.endswith(".md")
+                    for p in self.read.allow), "INVALID")
         _absolute_parts(self.journal)
         _absolute_parts(self.lock)
         require(os.path.dirname(self.read.root) == os.path.dirname(self.journal)
@@ -237,7 +238,12 @@ def _publish(fd,name,temp,raw,scope, *, replace=False):
             require(written>0,"UNKNOWN_OUTCOME")
             offset+=written
         os.fsync(f)
-        require(stat.S_IMODE(os.fstat(f).st_mode)==0o640)
+        ready=os.fstat(f)
+        require(stat.S_ISREG(ready.st_mode) and ready.st_nlink==1
+                and ready.st_uid==scope.read.uid and ready.st_gid==scope.read.gid
+                and stat.S_IMODE(ready.st_mode)==0o640 and ready.st_size==len(raw))
+        _no_xattrs(f)
+        require(_metadata(os.stat(temp,dir_fd=fd,follow_symlinks=False))==_metadata(ready))
     finally:
         os.close(f)
     require(replace or not _exists(fd,name))
@@ -445,15 +451,18 @@ def replace_document(scope,generation,request_id,owner,path,expected_sha256,cont
         raise
 
 
-def transaction_status(scope,request_id):
-    require(type(scope) is WriteScope and matches(IDENT,request_id),"INVALID")
+def transaction_status(scope,request_id=None):
+    require(type(scope) is WriteScope and
+            (request_id is None or matches(IDENT,request_id)),"INVALID")
     with opened(scope) as journal:
         pending=journal.pending
+        if request_id is None and pending is not None:
+            request_id=pending["request_id"]
         old=journal.records.get(request_id)
-        tx=old or (pending if pending and pending["request_id"]==request_id else None)
+        matched=pending if pending and pending["request_id"]==request_id else None
+        tx=old or matched
         return {"generation":journal.generation,"receipt":old,
-                "pending":pending if pending and pending["request_id"]==request_id else None,
-                "current_sha256":journal.current(tx) if tx else None}
+                "pending":matched,"current_sha256":journal.current(tx) if tx else None}
 
 
 def recover_transaction(scope,generation,request_id,fingerprint,action):

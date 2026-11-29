@@ -186,7 +186,7 @@ def tools_for(scope, *, maintenance=False):
            _schema(props,tuple(props)),replace_document)}
     if maintenance:
         tools["transaction_status"]=("Inspect one transaction.",
-            _schema({"request_id":identifier},("request_id",)),transaction_status)
+            _schema({"request_id":identifier}),transaction_status)
         recover={"generation":identifier,"request_id":identifier,"fingerprint":sha,
                  "action":{"type":"string","enum":["finish","cancel"]}}
         tools["recover_transaction"]=("Reconcile a pending synthetic transaction.",

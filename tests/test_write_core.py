@@ -9,7 +9,7 @@ from unittest.mock import patch
 from keelaryn_access.read_core import AccessError, Scope
 from keelaryn_access.write_core import (
     WriteScope, Journal, GEN_SCHEMA, encoded, request, digest, opened,
-    DATA_TMP, PENDING_TMP, RECEIPT_TMP,
+    DATA_TMP, PENDING_TMP, RECEIPT_TMP, MAX_RECEIPTS, transaction_status,
 )
 
 
@@ -273,3 +273,43 @@ class SyntheticWrite(unittest.TestCase):
             self.open_journal()
         self.assertFalse((self.journal/"generation.json").exists())
         self.assertEqual(self.file.read_bytes(),b"old")
+
+    def test_lost_request_status_and_explicit_cancel(self):
+        from contextlib import contextmanager
+        tx,raw=self.tx()
+        self.open_journal().begin(tx,raw)
+        @contextmanager
+        def fixture(_):
+            yield self.open_journal()
+        with patch("keelaryn_access.write_core.opened",fixture):
+            value=transaction_status(self.scope)
+        self.assertEqual(value["pending"],tx)
+        self.assertIsNone(value["receipt"])
+        self.assertEqual(value["current_sha256"],digest(b"old"))
+        out=self.open_journal().recover(value["generation"],tx["request_id"],
+                                       tx["fingerprint"],"cancel")
+        self.assertEqual(out["receipt"]["result"],"cancelled")
+        self.assertEqual(self.file.read_bytes(),b"old")
+
+    def test_real_receipt_limit_and_preintent_reserve(self):
+        from types import SimpleNamespace
+        tx,raw=self.tx()
+        for f in (SimpleNamespace(f_frsize=4096,f_bavail=1,f_favail=100),
+                  SimpleNamespace(f_frsize=4096,f_bavail=1000,f_favail=1)):
+            with patch("keelaryn_access.write_core.os.fstatvfs",return_value=f):
+                with self.assertRaisesRegex(AccessError,"^LIMIT$"):
+                    self.open_journal().replace(tx,raw)
+            self.assertFalse((self.journal/"pending.json").exists())
+        # Seed valid metadata only; independent capacity/lookup at the actual cap.
+        for n in range(MAX_RECEIPTS):
+            row,_=self.tx("old",format(n+100,"032x"))
+            p=self.receipts/(row["request_id"]+".json")
+            p.write_bytes(encoded({**row,"result":"unchanged"}))
+            p.chmod(0o640)
+        j=self.open_journal()
+        self.assertEqual(len(j.records),MAX_RECEIPTS)
+        with self.assertRaisesRegex(AccessError,"^LIMIT$"):
+            j.replace(tx,raw)
+        row,data=self.tx("old",format(100,"032x"))
+        self.assertEqual(self.open_journal().replace(row,data)["receipt"]["result"],"unchanged")
+        self.assertFalse((self.journal/"pending.json").exists())
