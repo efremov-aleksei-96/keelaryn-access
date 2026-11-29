@@ -21,6 +21,7 @@ import sysconfig
 import tempfile
 import time
 import uuid
+import zipfile
 
 REPO = Path(__file__).resolve().parents[1]
 LOCK = REPO / "requirements-g1-linux-cp312-x86_64.txt"
@@ -118,6 +119,65 @@ def no_stage_mounts(raw, stage):
                 "mount remains under fixture")
 
 
+def wheel_manifest(wheelhouse, pins):
+    """Expected bytes come from exact locked archives, not installed RECORD."""
+    require(wheelhouse.is_dir() and not wheelhouse.is_symlink(), "unsafe wheelhouse")
+    expected, seen, generated = {}, set(), set()
+    hashes = {digest for _, digest in pins.values()}
+    require(len(hashes)==len(pins), "duplicate lock hash")
+    for wheel in sorted(wheelhouse.iterdir()):
+        require(stat.S_ISREG(wheel.lstat().st_mode) and wheel.suffix==".whl",
+                "unexpected wheelhouse entry")
+        digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+        require(digest in hashes and digest not in seen, "unexpected or duplicate wheel")
+        seen.add(digest)
+        with zipfile.ZipFile(wheel) as archive:
+            members = [m for m in archive.infolist() if not m.is_dir()]
+            records = [m.filename for m in members if m.filename.endswith(".dist-info/RECORD")]
+            require(len(records)==1, "wheel RECORD identity")
+            prefix = records[0].rsplit("/",1)[0]
+            require("/" not in prefix, "wheel metadata path")
+            extras = {prefix+"/"+name for name in ("RECORD","INSTALLER","REQUESTED")}
+            require(not (extras & (generated | expected.keys())), "metadata overlap")
+            generated.update(extras)
+            local = set()
+            for member in members:
+                name = member.filename
+                require(name not in local and not name.startswith("/")
+                        and "\\" not in name and all(p not in ("",".","..") for p in name.split("/"))
+                        and ".data/" not in name and not name.endswith((".pth",".pyc"))
+                        and Path(name).name not in ("sitecustomize.py","usercustomize.py")
+                        and not stat.S_ISLNK(member.external_attr>>16),
+                        "unsafe wheel member")
+                local.add(name)
+                if name==records[0]:
+                    continue
+                require(name not in expected and name not in generated,
+                        "overlapping or generated wheel member")
+                expected[name] = hashlib.sha256(archive.read(member)).hexdigest()
+    require(seen==hashes, "incomplete wheelhouse")
+    return expected, generated
+
+
+def verify_payload(path, expected, *, generated=(), bootstrap=False):
+    require(path.is_dir() and not path.is_symlink(), "unsafe payload root")
+    seen = set()
+    for p, st in regular_tree(path):
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        name = p.relative_to(path).as_posix()
+        top = name.split("/")[0]
+        if bootstrap and (top=="pip" or (top.startswith("pip-") and top.endswith(".dist-info"))):
+            continue
+        if name in generated:
+            continue
+        require(name in expected, "unexpected payload file")
+        require(hashlib.sha256(p.read_bytes()).hexdigest()==expected[name],
+                "payload hash mismatch")
+        seen.add(name)
+    require(seen==set(expected), "missing payload file")
+
+
 def locked_site():
     require(sys.prefix != sys.base_prefix, "clean venv required")
     site = Path(sysconfig.get_paths()["purelib"])
@@ -130,18 +190,20 @@ def locked_site():
         require(match is not None, "invalid lock")
         name = normalize(match[1])
         require(name not in pins, "duplicate pin")
-        pins[name] = match[2]
+        pins[name] = (match[2],match[3])
     require(len(pins) == 28, "unexpected locked package count")
     seen = {}
     for dist in importlib.metadata.distributions(path=[str(site)]):
         name = normalize(dist.metadata["Name"])
         require(name not in seen, "duplicate installed distribution")
         seen[name] = dist.version
-    require({k:v for k,v in seen.items() if k != "pip"} == pins,
-            "installed set differs from lock")
+    require({k:v for k,v in seen.items() if k != "pip"} ==
+            {k:v for k,(v,_) in pins.items()}, "installed set differs from lock")
+    expected, generated = wheel_manifest(REPO/".wheelhouse", pins)
+    verify_payload(site, expected, generated=generated, bootstrap=True)
     command([sys.executable, "-I", "-m", "pip", "check"])
     list(regular_tree(site))
-    return site
+    return site, expected
 
 
 PROBE = r"""
@@ -182,8 +244,9 @@ raise SystemExit(0 if all(checks.values()) else 1)
 
 
 class Lab:
-    def __init__(self, site):
+    def __init__(self, site, expected):
         self.site = site
+        self.expected = expected
         self.stage = Path("/run") / ("ag1-" + uuid.uuid4().hex[:16])
         self.fixture = self.stage / "fixture"
         self.docs = self.fixture / "docs"
@@ -207,8 +270,12 @@ class Lab:
         list(regular_tree(REPO/"src"))
         shutil.copytree(REPO/"src", self.stage/"src", dirs_exist_ok=True,
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        shutil.copytree(self.site, self.stage/"deps", dirs_exist_ok=True,
-                        ignore=shutil.ignore_patterns("pip", "pip-*.dist-info", "__pycache__", "*.pyc"))
+        for name in sorted(self.expected):
+            target = self.stage/"deps"/name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(self.site/name, target)
+            target.chmod(0o644)
+        verify_payload(self.stage/"deps", self.expected)
         with tempfile.TemporaryDirectory(prefix="ag1-input-") as d:
             tmp = Path(d)
             fixtures = {
@@ -363,6 +430,7 @@ class Lab:
             finally:
                 if proc.poll() is None:
                     proc.kill()
+        verify_payload(self.stage/"deps", self.expected)
         require(tree_identity(self.stage)==self.before,"disposable source/data changed")
         print(json.dumps({"cli_mcp_cases":len(cases),"stall":"timeout","unchanged":True}))
 
@@ -398,15 +466,19 @@ def main():
             os.geteuid()!=0 and sys.platform=="linux" and
             platform.machine()=="x86_64" and sys.version_info[:2]==(3,12),
             "disposable hosted Linux qualification only")
-    site=locked_site()
     revision=command(["git","rev-parse","HEAD"]).stdout.decode().strip()
     require(re.fullmatch(r"[0-9a-f]{40}",revision),"source revision unknown")
     command(["git","diff","--quiet","HEAD","--"])
     verify_source(REPO, command(["git","ls-tree","-r","-z",revision,"--","src","tests",
                                 "README.md","LICENSE","pyproject.toml",LOCK.name]).stdout)
+    libc,version=platform.libc_ver()
+    require(libc=="glibc" and tuple(map(int,version.split("."))) >= (2,34),
+            "unsupported lock platform")
+    site,expected=locked_site()
+    print(json.dumps({"verified_wheel_payload_files":len(expected)}))
     print(json.dumps({"revision":revision,"lock_sha256":hashlib.sha256(LOCK.read_bytes()).hexdigest(),
                       "python":platform.python_version(),"libc":platform.libc_ver()}))
-    lab=Lab(site)
+    lab=Lab(site,expected)
     try:
         lab.setup()
         lab.qualify()

@@ -3,8 +3,10 @@ import hashlib
 from pathlib import Path
 import tempfile
 import unittest
+import zipfile
 
-from qualify_disposable import verify_source, readonly_mounts, no_stage_mounts
+from qualify_disposable import (verify_source, readonly_mounts, no_stage_mounts,
+                                wheel_manifest, verify_payload)
 
 
 class QualificationControls(unittest.TestCase):
@@ -48,3 +50,46 @@ class QualificationControls(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             no_stage_mounts(row, Path("/run/ag1"))
         no_stage_mounts(row, Path("/run/other"))
+
+    def test_locked_payload_identity_and_extras(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wh = root/"wheels"
+            wh.mkdir()
+            wheel = wh/"synthetic-1-py3-none-any.whl"
+            with zipfile.ZipFile(wheel,"w") as z:
+                z.writestr("example.py", b"synthetic")
+                z.writestr("synthetic-1.dist-info/RECORD", b"")
+            pins = {"synthetic":("1",hashlib.sha256(wheel.read_bytes()).hexdigest())}
+            expected, generated = wheel_manifest(wh,pins)
+            site = root/"site"
+            site.mkdir()
+            (site/"example.py").write_bytes(b"synthetic")
+            verify_payload(site,expected)
+            for name in ("extra.py","example.py"):
+                p=site/name
+                p.write_bytes(b"tampered")
+                with self.assertRaises(RuntimeError):
+                    verify_payload(site,expected)
+                if name=="extra.py":
+                    p.unlink()
+                else:
+                    p.write_bytes(b"synthetic")
+            (site/"example.py").unlink()
+            with self.assertRaises(RuntimeError):
+                verify_payload(site,expected)
+            wheel.write_bytes(b"wrong wheel")
+            with self.assertRaises(RuntimeError):
+                wheel_manifest(wh,pins)
+
+    def test_wheel_rejects_path_escape_and_pth(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wh=Path(tmp)
+            wheel=wh/"synthetic-1-py3-none-any.whl"
+            for name in ("../outside.py","startup.pth","sitecustomize.py"):
+                with zipfile.ZipFile(wheel,"w") as z:
+                    z.writestr(name,b"synthetic")
+                    z.writestr("synthetic-1.dist-info/RECORD",b"")
+                pins={"synthetic":("1",hashlib.sha256(wheel.read_bytes()).hexdigest())}
+                with self.assertRaises(RuntimeError):
+                    wheel_manifest(wh,pins)
