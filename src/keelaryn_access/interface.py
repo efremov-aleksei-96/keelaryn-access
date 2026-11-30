@@ -16,6 +16,7 @@ MAX_WIRE_RESPONSE = 128 * 1024
 MAX_MESSAGES = 256
 SCHEMA = "keelaryn-access.read.v1"
 WRITE_SCHEMA = "keelaryn-access.synthetic-write.v1"
+RECOVERY_SCHEMA = "keelaryn-access.synthetic-recovery.v1"
 CODES = frozenset({"INVALID", "INVALID_ENCODING", "DENIED", "UNSAFE",
                    "LIMIT", "CHANGED", "UNAVAILABLE", "INTERNAL", "LOCKED", "BUSY",
                    "CONFLICT", "STALE_GENERATION", "UNKNOWN_OUTCOME"})
@@ -103,10 +104,16 @@ def load_scope(config_path):
             os.close(fd)
     config = strict_json(raw, MAX_CONFIG)
     common = {"schema", "root", "allow", "uid", "gid", "dir_mode", "file_mode"}
-    write = config.get("schema")==WRITE_SCHEMA
+    recovery = config.get("schema")==RECOVERY_SCHEMA
+    write = config.get("schema") in (WRITE_SCHEMA,RECOVERY_SCHEMA)
     extra = {"owner","journal","lock","lock_dev","lock_ino"} if write else set()
+    if recovery:
+        extra |= {"expected_generation","maintenance"}
+        from .write_core import IDENT,matches
+        if not matches(IDENT,config.get("expected_generation")) or type(config.get("maintenance")) is not bool:
+            raise AccessError("INVALID")
     if (set(config) != common|extra
-            or config["schema"] not in (SCHEMA,WRITE_SCHEMA) or type(config["allow"]) is not list
+            or config["schema"] not in (SCHEMA,WRITE_SCHEMA,RECOVERY_SCHEMA) or type(config["allow"]) is not list
             or config["dir_mode"] not in ("0700", "0750", "0755")
             or config["file_mode"] not in ("0600", "0640", "0644")):
         raise AccessError("INVALID")
@@ -134,7 +141,8 @@ def load_scope(config_path):
             os.close(pin)
     from .write_core import WriteScope
     return WriteScope(scope,config["owner"],config["journal"],config["lock"],
-                      config["lock_dev"],config["lock_ino"])
+                      config["lock_dev"],config["lock_ino"],
+                      config.get("expected_generation"),config.get("maintenance",False))
 
 
 def _schema(properties, required=()):
@@ -182,15 +190,24 @@ def tools_for(scope, *, maintenance=False):
            "owner":{"type":"string","maxLength":64},
            "path":{"type":"string","maxLength":320},
            "expected_sha256":sha,"content":{"type":"string","maxLength":8192}}
-    tools={**TOOLS,"replace_document":("Replace an existing synthetic document under CAS.",
-           _schema(props,tuple(props)),replace_document)}
+    tools=dict(TOOLS)
+    if not scope.maintenance:
+        tools["replace_document"]=("Replace an existing synthetic document under CAS.",
+           _schema(props,tuple(props)),replace_document)
     if maintenance:
         tools["transaction_status"]=("Inspect one transaction.",
             _schema({"request_id":identifier}),transaction_status)
         recover={"generation":identifier,"request_id":identifier,"fingerprint":sha,
                  "action":{"type":"string","enum":["finish","cancel"]}}
-        tools["recover_transaction"]=("Reconcile a pending synthetic transaction.",
-            _schema(recover,tuple(recover)),recover_transaction)
+        if scope.expected_generation is None or scope.maintenance:
+            tools["recover_transaction"]=("Reconcile a pending synthetic transaction.",
+                _schema(recover,tuple(recover)),recover_transaction)
+        if scope.maintenance:
+            from .recovery_core import recovery_inventory,rotate_generation
+            tools["recovery_inventory"]=("Inspect reconciled synthetic state.",
+                _schema({}),recovery_inventory)
+            tools["rotate_generation"]=("Fence restored requests after operator reconciliation.",
+                _schema({"expected_state_sha256":sha},("expected_state_sha256",)),rotate_generation)
     return tools
 
 

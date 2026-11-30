@@ -1,0 +1,120 @@
+"""Fast synthetic diagnostics, not actual isolation or backup qualification."""
+import errno
+import os
+import unittest
+from dataclasses import replace
+from unittest.mock import patch
+from contextlib import contextmanager
+
+from keelaryn_access.read_core import AccessError
+from keelaryn_access.write_core import Journal, digest
+from keelaryn_access.recovery_core import inventory, rotate, capture_under_lock
+from keelaryn_access.interface import tools_for, execute
+# Reuse fixture implementation, not its unittest class in discovery.
+import test_write_core as fixtures
+
+
+class RecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.f=fixtures.SyntheticWrite("test_replace_and_repeat")
+        self.addCleanup(self.f.doCleanups)
+        self.f.setUp()
+        self.old=self.f.scope
+        self.active=replace(self.old,expected_generation=self.f.gen)
+        self.maint=replace(self.active,maintenance=True)
+
+    def journal(self,scope=None):
+        return Journal(scope or self.maint,*self.f.fds)
+
+    def committed(self):
+        tx,raw=self.f.tx()
+        self.journal(self.active).replace(tx,raw)
+        return tx
+
+    def test_rotation_preserves_bytes_and_receipts_and_stales_old_scope(self):
+        tx=self.committed()
+        before=inventory(self.journal())
+        result=rotate(self.journal(),before["state_sha256"])
+        self.assertNotEqual(result["generation"],self.f.gen)
+        new=replace(self.active,expected_generation=result["generation"])
+        after=inventory(self.journal(new))
+        self.assertEqual(before["documents"],after["documents"])
+        self.assertEqual(before["receipts"],after["receipts"])
+        for old in (self.active,self.maint):
+            with self.assertRaisesRegex(AccessError,"^LOCKED$"):self.journal(old)
+        with self.assertRaisesRegex(AccessError,"^STALE_GENERATION$"):
+            self.journal(new).replace(tx,b"new")
+
+    def test_pending_blocks_rotation_until_explicit_cancel(self):
+        tx,raw=self.f.tx()
+        self.journal(self.active).begin(tx,raw)
+        with self.assertRaises(AccessError):inventory(self.journal())
+        with self.assertRaises(AccessError):rotate(self.journal(),"0"*64)
+        self.journal().recover(self.f.gen,self.f.rid,tx["fingerprint"],"cancel")
+        before=inventory(self.journal())
+        self.assertEqual(len(before["receipts"]),1)
+        rotate(self.journal(),before["state_sha256"])
+        self.assertEqual(self.f.file.read_bytes(),b"old")
+
+    def test_maintenance_cannot_replace_and_no_MCP_recovery(self):
+        tx,raw=self.f.tx()
+        with self.assertRaisesRegex(AccessError,"^DENIED$"):self.journal().replace(tx,raw)
+        self.assertNotIn("replace_document",tools_for(self.maint))
+        self.assertNotIn("rotate_generation",tools_for(self.maint))
+        self.assertIn("rotate_generation",tools_for(self.maint,maintenance=True))
+        self.assertNotIn("rotate_generation",tools_for(self.active,maintenance=True))
+        self.assertNotIn("recover_transaction",tools_for(self.active,maintenance=True))
+        self.assertFalse(execute(self.maint,"replace_document",{},maintenance=True)[0])
+
+    def test_state_mismatch_or_collision_refuses_rotation(self):
+        before=inventory(self.journal())
+        with self.assertRaisesRegex(AccessError,"^CHANGED$"):rotate(self.journal(),"0"*64)
+        with patch("keelaryn_access.recovery_core.secrets.token_hex",return_value=self.f.gen):
+            with self.assertRaises(AccessError):rotate(self.journal(),before["state_sha256"])
+        self.assertEqual(inventory(self.journal()),before)
+
+    def test_interrupted_rotation_locks_or_stales_config(self):
+        before=inventory(self.journal())
+        with patch("keelaryn_access.write_core.os.replace",side_effect=OSError(errno.EIO,"cut")):
+            with self.assertRaises(OSError):rotate(self.journal(),before["state_sha256"])
+        self.assertTrue((self.f.journal/".generation.tmp").exists())
+        with self.assertRaisesRegex(AccessError,"^LOCKED$"):self.journal()
+        self.assertEqual(self.f.file.read_bytes(),b"old")
+
+    def test_cut_after_generation_publish_old_config_locks(self):
+        before=inventory(self.journal())
+        original=os.replace
+        def cut(*a,**kw):
+            original(*a,**kw)
+            raise OSError(errno.EIO,"cut")
+        with patch("keelaryn_access.write_core.os.replace",side_effect=cut):
+            with self.assertRaises(OSError):rotate(self.journal(),before["state_sha256"])
+        with self.assertRaisesRegex(AccessError,"^LOCKED$"):self.journal()
+        self.assertEqual(self.f.file.read_bytes(),b"old")
+
+    def test_invalid_utf8_or_corrupt_receipt_cannot_admit(self):
+        self.committed()
+        self.f.file.write_bytes(b"\xff")
+        with self.assertRaisesRegex(AccessError,"^LOCKED$"):inventory(self.journal())
+        self.f.file.write_bytes(b"new")
+        (self.f.receipts/(self.f.rid+".json")).write_bytes(b"{}")
+        with self.assertRaisesRegex(AccessError,"^LOCKED$"):self.journal()
+
+    def test_backup_boundary_releases_on_failure_and_refusal(self):
+        events=[]
+        @contextmanager
+        def lock(*args):
+            events.append(("enter",args))
+            try:yield
+            finally:events.append("exit")
+        def archive(name):
+            events.append(name)
+            raise RuntimeError("archive refused")
+        with patch("keelaryn_access.recovery_core.common_lock",lock):
+            with self.assertRaisesRegex(RuntimeError,"archive refused"):
+                capture_under_lock("/synthetic/lock",1,2,archive,"archive")
+        self.assertEqual(events,[("enter",("/synthetic/lock",1,2)),"archive","exit"])
+        with patch("keelaryn_access.recovery_core.common_lock",side_effect=AccessError("BUSY")):
+            with self.assertRaisesRegex(AccessError,"^BUSY$"):
+                capture_under_lock("/synthetic/lock",1,2,archive,"archive")
+        self.assertEqual(len(events),3)

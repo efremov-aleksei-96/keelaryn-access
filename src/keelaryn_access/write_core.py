@@ -62,6 +62,8 @@ class WriteScope:
     lock: str
     lock_dev: int
     lock_ino: int
+    expected_generation: str | None = None
+    maintenance: bool = False
 
     def __post_init__(self):
         require(type(self.read) is Scope and self.read.uid == os.geteuid()
@@ -69,6 +71,9 @@ class WriteScope:
                 and self.read.dir_mode == 0o750 and self.read.file_mode == 0o640,
                 "DENIED")
         require(matches(OWNER, self.owner), "INVALID")
+        require(type(self.maintenance) is bool and
+                (self.expected_generation is None or matches(IDENT,self.expected_generation))
+                and (not self.maintenance or self.expected_generation is not None),"INVALID")
         # Initial G2 candidate intentionally supports one dedicated flat scope.
         require(all(len(_parts(p)) == 1 and p.endswith(".md")
                     for p in self.read.allow), "INVALID")
@@ -91,7 +96,16 @@ def _no_xattrs(fd):
 def locked(scope):
     """Use the pre-provisioned inode; no create, no recursive acquisition."""
     require(type(scope) is WriteScope, "DENIED")
-    parent, name = os.path.split(scope.lock)
+    with common_lock(scope.lock,scope.lock_dev,scope.lock_ino):
+        yield
+
+
+@contextmanager
+def common_lock(path,dev,ino):
+    """Identical lock primitive for writer, maintenance and independent Backup."""
+    _absolute_parts(path)
+    require(type(dev) is int and dev>=0 and type(ino) is int and ino>0,"INVALID")
+    parent, name = os.path.split(path)
     with _absolute_directory(parent, 0) as directory:
         ds = os.fstat(directory)
         require(ds.st_uid == 0 and not ds.st_mode & 0o022)
@@ -100,10 +114,11 @@ def locked(scope):
             st = os.fstat(pin)
             require(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and st.st_nlink == 1
                     and st.st_size == 0 and stat.S_IMODE(st.st_mode) in (0o444,0o644)
-                    and (st.st_dev,st.st_ino)==(scope.lock_dev,scope.lock_ino))
+                    and (st.st_dev,st.st_ino)==(dev,ino))
             fd = os.open(f"/proc/self/fd/{pin}", READ)
             try:
                 require(_metadata(os.fstat(fd)) == _metadata(st))
+                require(not os.get_inheritable(fd),"LOCKED")
                 deadline=time.monotonic()+LOCK_TIMEOUT
                 while True:
                     try:
@@ -266,6 +281,8 @@ class Journal:
         require(set(generation)=={"schema","generation"} and generation["schema"]==GEN_SCHEMA
                 and matches(IDENT,generation["generation"]))
         self.generation=generation["generation"]
+        require(scope.expected_generation is None or
+                scope.expected_generation==self.generation,"LOCKED")
         self.pending=None
         if _exists(journal,"pending.json"):
             self.pending=_validate_tx(_record(journal,"pending.json",scope),scope)
@@ -356,6 +373,7 @@ class Journal:
         os.fsync(self.journal)
 
     def replace(self,tx,raw):
+        require(not self.scope.maintenance,"DENIED")
         _validate_tx(tx,self.scope)
         require(type(raw) is bytes and len(raw)<=MAX_CONTENT
                 and digest(raw)==tx["new_sha256"],"INVALID")
@@ -390,6 +408,7 @@ class Journal:
         return {"receipt":receipt,"current_sha256":tx["new_sha256"]}
 
     def recover(self,generation,request_id,fingerprint,action):
+        require(self.scope.expected_generation is None or self.scope.maintenance,"DENIED")
         require(generation==self.generation,"STALE_GENERATION")
         tx=self.pending
         require(tx is not None and tx["request_id"]==request_id
