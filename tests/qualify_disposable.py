@@ -532,8 +532,8 @@ def run_full_suite():
     suite=unittest.defaultTestLoader.discover(str(REPO/"tests"))
     result=unittest.TextTestRunner(verbosity=2).run(suite)
     # Exact G1/G2 inventory plus the G3 diagnostics; not G3 qualification.
-    require_full_suite(result,88)
-    print("G3_FULL_REGRESSION_PASS 88/88")
+    require_full_suite(result,90)
+    print("G3_FULL_REGRESSION_PASS 90/90")
 
 
 def main():
@@ -570,6 +570,13 @@ def main():
     command(["git","diff","--quiet","HEAD","--"])
     source=verify_source(REPO, command(["git","ls-tree","-r","-z",revision,"--","src","tests",
                                 "README.md","LICENSE","pyproject.toml",LOCK.name]).stdout)
+    if recovery:
+        from recovery_archive import qualified_capture_subset
+        subset=qualified_capture_subset(backup_source,backup_sha)
+        print(json.dumps({"g3_external_input_sha256":backup_sha,
+                          "g3_exact_subset_sha256":hashlib.sha256(subset).hexdigest()}))
+        backup_source=subset
+        backup_sha=hashlib.sha256(subset).hexdigest()
     libc,version=platform.libc_ver()
     require(libc=="glibc" and tuple(map(int,version.split("."))) >= (2,34),
             "unsupported lock platform")

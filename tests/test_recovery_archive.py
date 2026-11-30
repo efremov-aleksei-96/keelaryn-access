@@ -4,7 +4,7 @@ import tarfile
 import tempfile
 from pathlib import Path
 import unittest
-from recovery_archive import local_capture,verify_archive,restore_data,sha,capture_subset
+from recovery_archive import local_capture,verify_archive,restore_data,sha,capture_subset,qualified_capture_subset
 
 
 def fixture():
@@ -87,3 +87,15 @@ raise RuntimeError("top level must not execute")
         with self.assertRaises(RuntimeError):local_capture(source,sha(source),Path("/"))
         missing=source.replace(b"def manifest():",b"def different():")
         with self.assertRaises(RuntimeError):local_capture(missing,sha(missing),root)
+
+    def test_different_correctly_hashed_capture_source_is_not_qualified(self):
+        source=b"""LIMIT=1
+BAD=None
+RESERVED=set()
+def must(ok,message):pass
+def sha(f):return "synthetic"
+def manifest():return {}
+def make_archive(archive):return "synthetic"
+"""
+        with self.assertRaisesRegex(RuntimeError,"unqualified local capture revision"):
+            qualified_capture_subset(source,sha(source))

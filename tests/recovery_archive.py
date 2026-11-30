@@ -15,6 +15,7 @@ MAX_ARCHIVE=16*1024*1024
 MAX_MEMBERS=320
 FUNCTIONS={"must","sha","manifest","make_archive"}
 CONSTANTS={"LIMIT","BAD","RESERVED"}
+QUALIFIED_CAPTURE_SHA256="bb00299fc045e4d262cb63ccd7699b0671e7c18b8f4a604a55e18b32a099d063"
 
 
 def require(ok,message):
@@ -46,6 +47,12 @@ def capture_subset(source,expected_sha):
     require(ast.dump(ast.parse(subset),include_attributes=False)==
             ast.dump(ast.Module(body=nodes,type_ignores=[]),include_attributes=False),
             "selected source differs")
+    return subset
+
+
+def qualified_capture_subset(source,expected_sha):
+    subset=capture_subset(source,expected_sha)
+    require(sha(subset)==QUALIFIED_CAPTURE_SHA256,"unqualified local capture revision")
     return subset
 
 

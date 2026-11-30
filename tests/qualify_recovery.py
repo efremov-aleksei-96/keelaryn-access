@@ -8,7 +8,7 @@ import tempfile
 
 from qualify_disposable import ENV, REPO, command, require, root, verify_payload, readonly_mounts
 from qualify_write import WriteLab, GEN
-from recovery_archive import verify_archive, restore_data, sha, capture_subset
+from recovery_archive import verify_archive, restore_data, sha, qualified_capture_subset
 
 CAPTURE=r"""
 import contextlib,fcntl,hashlib,io,os,stat,subprocess,sys,tempfile
@@ -87,7 +87,7 @@ class CaptureLab(WriteLab):
         self.backup_source=self.stage/"backup-input.py"
         self.backup_helper=self.stage/"recovery_archive.py"
         self.backup_runlock=self.coord/"backup.run.lock"
-        subset=capture_subset(source,source_sha)
+        subset=qualified_capture_subset(source,source_sha)
         self.install(self.backup_source,subset,0,0,"0444")
         self.install(self.backup_helper,(REPO/"tests/recovery_archive.py").read_bytes(),0,0,"0444")
         self.install(self.backup_runlock,b"",self.reader_uid,self.group_gid,"0600")
@@ -162,8 +162,11 @@ class CaptureLab(WriteLab):
                 proc.communicate(timeout=10)
                 require(proc.poll() is not None,"old launcher did not exit")
                 events=Path("/sys/fs/cgroup")/cgroup.lstrip("/")/"cgroup.events"
-                if events.exists():
-                    require("populated 0" in events.read_text().splitlines(),"old cgroup populated")
+                present=root("test","-e",events,check=False).returncode
+                require(present in (0,1),"old cgroup observation failed")
+                if present==0:
+                    require("populated 0" in root("cat",events).stdout.decode().splitlines(),
+                            "old cgroup populated")
                 state=self.show(unit,"LoadState")
                 require(state=="not-found" or (state=="loaded" and
                         self.show(unit,"MainPID")=="0" and

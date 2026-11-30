@@ -166,3 +166,20 @@ class RecoveryTests(unittest.TestCase):
             replace_document(self.old,self.f.gen,self.f.rid,"synthetic","sample.md",digest(b"old"),"new")
         with self.assertRaisesRegex(AccessError,"^DENIED$"):
             recover_transaction(self.old,self.f.gen,self.f.rid,"0"*64,"cancel")
+
+    def test_self_granted_recovery_configuration_denied(self):
+        from keelaryn_access.interface import load_scope,RECOVERY_SCHEMA
+        from keelaryn_access.write_core import encoded
+        from pathlib import Path
+        config=Path(self.f.temp.name)/"self-granted.json"
+        settings={"schema":RECOVERY_SCHEMA,"root":str(self.f.docs),
+            "allow":["sample.md"],"uid":os.geteuid(),"gid":os.getegid(),
+            "dir_mode":"0750","file_mode":"0640","owner":"synthetic",
+            "journal":str(self.f.journal),"lock":self.old.lock,
+            "lock_dev":self.old.lock_dev,"lock_ino":self.old.lock_ino,
+            "expected_generation":self.f.gen,"maintenance":True}
+        for mode in (False,True):
+            config.write_bytes(encoded({**settings,"maintenance":mode}))
+            config.chmod(0o644)
+            with self.assertRaises(AccessError):load_scope(str(config))
+        self.assertEqual(self.f.file.read_bytes(),b"old")
