@@ -532,8 +532,8 @@ def run_full_suite():
     suite=unittest.defaultTestLoader.discover(str(REPO/"tests"))
     result=unittest.TextTestRunner(verbosity=2).run(suite)
     # Exact G1/G2 inventory plus the G3 diagnostics; not G3 qualification.
-    require_full_suite(result,85)
-    print("G3_FULL_REGRESSION_PASS 85/85")
+    require_full_suite(result,88)
+    print("G3_FULL_REGRESSION_PASS 88/88")
 
 
 def main():
@@ -550,7 +550,18 @@ def main():
         require(path.is_absolute() and not path.is_symlink() and path.is_file()
                 and not path.resolve().is_relative_to(REPO) and path.stat().st_size<=128*1024,
                 "external Backup input outside checkout required")
-        backup_source=path.read_bytes()
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+        try:
+            before=os.fstat(fd)
+            require(stat.S_ISREG(before.st_mode) and before.st_nlink==1 and
+                    0<before.st_size<=128*1024,"external input identity")
+            with os.fdopen(os.dup(fd),"rb") as stream:
+                backup_source=stream.read(128*1024+1)
+            after=os.fstat(fd)
+            require((before.st_dev,before.st_ino,before.st_size,before.st_ctime_ns)==
+                    (after.st_dev,after.st_ino,after.st_size,after.st_ctime_ns) and
+                    len(backup_source)==before.st_size,"external input changed")
+        finally:os.close(fd)
         backup_sha=args[4]
         require(re.fullmatch(r"[a-f0-9]{64}",backup_sha) and
                 hashlib.sha256(backup_source).hexdigest()==backup_sha,"external Backup identity")

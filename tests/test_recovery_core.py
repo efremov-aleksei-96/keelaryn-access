@@ -138,3 +138,31 @@ class RecoveryTests(unittest.TestCase):
         config.chmod(0o600)
         with self.assertRaisesRegex(AccessError,"^INVALID$"):
             load_scope(str(config))
+
+    def test_independent_state_digest_detects_missing_old_receipt(self):
+        self.committed()
+        before=inventory(self.journal())
+        path=self.f.receipts/(self.f.rid+".json")
+        path.unlink()
+        with self.assertRaisesRegex(AccessError,"^CHANGED$"):
+            rotate(self.journal(),before["state_sha256"])
+        self.assertEqual(self.f.file.read_bytes(),b"new")
+
+    def test_target_pending_finish_then_rotation(self):
+        tx,raw=self.f.tx()
+        self.journal(self.active).begin(tx,raw)
+        self.f.file.write_bytes(raw)
+        receipt=self.journal().recover(self.f.gen,self.f.rid,tx["fingerprint"],"finish")["receipt"]
+        self.assertEqual(receipt["result"],"committed")
+        before=inventory(self.journal())
+        result=rotate(self.journal(),before["state_sha256"])
+        new=replace(self.active,expected_generation=result["generation"])
+        self.assertEqual(inventory(self.journal(new))["receipts"],before["receipts"])
+        self.assertEqual(self.f.file.read_bytes(),raw)
+
+    def test_unbound_public_write_and_recovery_functions_denied(self):
+        from keelaryn_access.write_core import replace_document,recover_transaction
+        with self.assertRaisesRegex(AccessError,"^DENIED$"):
+            replace_document(self.old,self.f.gen,self.f.rid,"synthetic","sample.md",digest(b"old"),"new")
+        with self.assertRaisesRegex(AccessError,"^DENIED$"):
+            recover_transaction(self.old,self.f.gen,self.f.rid,"0"*64,"cancel")

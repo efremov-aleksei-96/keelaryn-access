@@ -103,6 +103,7 @@ def locked(scope):
 @contextmanager
 def common_lock(path,dev,ino):
     """Identical lock primitive for writer, maintenance and independent Backup."""
+    require(os.geteuid()!=0,"DENIED")
     _absolute_parts(path)
     require(type(dev) is int and dev>=0 and type(ino) is int and ino>0,"INVALID")
     parent, name = os.path.split(path)
@@ -111,6 +112,7 @@ def common_lock(path,dev,ino):
         require(ds.st_uid == 0 and not ds.st_mode & 0o022)
         pin = os.open(name, PATH, dir_fd=directory)
         try:
+            require(not os.get_inheritable(pin),"LOCKED")
             st = os.fstat(pin)
             require(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and st.st_nlink == 1
                     and st.st_size == 0 and stat.S_IMODE(st.st_mode) in (0o444,0o644)
@@ -456,7 +458,8 @@ def opened(scope):
 
 
 def replace_document(scope,generation,request_id,owner,path,expected_sha256,content):
-    require(type(scope) is WriteScope,"DENIED")
+    require(type(scope) is WriteScope and scope.expected_generation is not None
+            and not scope.maintenance,"DENIED")
     tx,raw=request(scope,generation,request_id,owner,path,expected_sha256,content)
     try:
         with opened(scope) as journal:
@@ -485,7 +488,9 @@ def transaction_status(scope,request_id=None):
 
 
 def recover_transaction(scope,generation,request_id,fingerprint,action):
-    require(type(scope) is WriteScope and matches(IDENT,generation)
+    require(type(scope) is WriteScope and scope.maintenance and
+            scope.expected_generation is not None,"DENIED")
+    require(matches(IDENT,generation)
             and matches(IDENT,request_id) and matches(SHA,fingerprint)
             and type(action) is str and action in ("finish","cancel"),"INVALID")
     try:

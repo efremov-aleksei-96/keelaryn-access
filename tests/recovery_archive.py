@@ -25,20 +25,14 @@ def sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def local_capture(source,expected_sha,fixture_root):
-    """Only the verified local capture subset, with a synthetic ROOT.
-
-    The source and expected hash are trusted external qualification inputs.
-    Selecting AST nodes is not a sandbox for arbitrary code.
-    """
+def capture_subset(source,expected_sha):
+    """Select exact source segments; input must be trusted and hash-pinned."""
     require(type(source) is bytes and len(source)<=128*1024 and
             sha(source)==expected_sha,"Backup source identity")
-    require(type(fixture_root) is Path or isinstance(fixture_root,Path),"fixture root")
-    require(fixture_root.is_absolute() and fixture_root.name=="synthetic-data",
-            "synthetic capture root")
+    text=source.decode("utf-8")
     nodes=[]
     seen=set()
-    for node in ast.parse(source).body:
+    for node in ast.parse(text).body:
         if isinstance(node,ast.FunctionDef) and node.name in FUNCTIONS:
             require(not node.decorator_list and node.name not in seen,"unexpected function")
             seen.add(node.name);nodes.append(node)
@@ -48,9 +42,25 @@ def local_capture(source,expected_sha,fixture_root):
                 require(name not in seen,"duplicate constant")
                 seen.add(name);nodes.append(node)
     require(seen==FUNCTIONS|CONSTANTS,"incomplete local capture source")
+    subset=("\n\n".join(ast.get_source_segment(text,n) for n in nodes)+"\n").encode("utf-8")
+    require(ast.dump(ast.parse(subset),include_attributes=False)==
+            ast.dump(ast.Module(body=nodes,type_ignores=[]),include_attributes=False),
+            "selected source differs")
+    return subset
+
+
+def local_capture(source,expected_sha,fixture_root):
+    """Only the verified local capture subset, with a synthetic ROOT.
+
+    The source and expected hash are trusted external qualification inputs.
+    Selecting AST nodes is not a sandbox for arbitrary code.
+    """
+    require(isinstance(fixture_root,Path) and fixture_root.is_absolute()
+            and fixture_root.name=="synthetic-data","synthetic capture root")
+    subset=capture_subset(source,expected_sha)
     # Only this pinned subset executes, not imports, credential globals or main.
     env={"ROOT":fixture_root,"hashlib":hashlib,"re":re,"stat":stat,"tarfile":tarfile}
-    exec(compile(ast.Module(body=nodes,type_ignores=[]),"verified-local-capture","exec"),env)
+    exec(compile(subset,"verified-local-capture","exec"),env)
     return env["make_archive"]
 
 

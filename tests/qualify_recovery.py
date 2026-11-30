@@ -6,12 +6,12 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from qualify_disposable import ENV, REPO, command, require, root, verify_payload, tree_identity
+from qualify_disposable import ENV, REPO, command, require, root, verify_payload, readonly_mounts
 from qualify_write import WriteLab, GEN
-from recovery_archive import verify_archive, restore_data, sha
+from recovery_archive import verify_archive, restore_data, sha, capture_subset
 
 CAPTURE=r"""
-import contextlib,fcntl,hashlib,io,os,stat,sys,tempfile
+import contextlib,fcntl,hashlib,io,os,stat,subprocess,sys,tempfile
 from pathlib import Path
 from keelaryn_access.read_core import AccessError
 from keelaryn_access.write_core import common_lock
@@ -36,6 +36,11 @@ try:
             except OSError:continue
             if (info.st_dev,info.st_ino)==(dev,ino):matched.append(int(name))
         if not matched or any(os.get_inheritable(x) for x in matched):raise SystemExit(72)
+        child="import os,sys; ids={tuple(map(int,sys.argv[1:3])),tuple(map(int,sys.argv[3:5]))}\nfor n in os.listdir('/proc/self/fd'):\n try: s=os.fstat(int(n))\n except OSError: continue\n if (s.st_dev,s.st_ino) in ids: raise SystemExit(1)"
+        result=subprocess.run([sys.executable,"-B","-S","-c",child,str(dev),str(ino),
+                               str(st.st_dev),str(st.st_ino)],close_fds=False,
+                              capture_output=True,timeout=3)
+        if result.returncode!=0:raise SystemExit(78)
         try:
             with common_lock(lock,dev,ino):raise SystemExit(73)
         except AccessError as exc:
@@ -54,6 +59,7 @@ try:
             raise
         if mode!="normal":raise SystemExit(76)
         with common_lock(lock,dev,ino):pass
+        if not 0<archive.stat().st_size<=16*1024*1024:raise SystemExit(79)
         raw=archive.read_bytes()
         if hashlib.sha256(raw).hexdigest()!=digest_out:raise SystemExit(77)
         sys.stdout.buffer.write(digest_out.encode("ascii")+b"\n"+raw)
@@ -81,10 +87,18 @@ class CaptureLab(WriteLab):
         self.backup_source=self.stage/"backup-input.py"
         self.backup_helper=self.stage/"recovery_archive.py"
         self.backup_runlock=self.coord/"backup.run.lock"
-        self.install(self.backup_source,source,0,0,"0444")
+        subset=capture_subset(source,source_sha)
+        self.install(self.backup_source,subset,0,0,"0444")
         self.install(self.backup_helper,(REPO/"tests/recovery_archive.py").read_bytes(),0,0,"0444")
         self.install(self.backup_runlock,b"",self.reader_uid,self.group_gid,"0600")
-        self.backup_sha=source_sha
+        self.backup_sha=sha(subset)
+        print(json.dumps({"g3_backup_input_sha256":source_sha,"g3_capture_subset_sha256":self.backup_sha}))
+
+    def observe_payload(self,pid,uid,status):
+        super().observe_payload(pid,uid,status)
+        if self.reader:
+            readonly_mounts(root("cat","/proc/"+pid+"/mountinfo").stdout.decode(),
+                            (self.backup_source,self.backup_helper))
 
     def capture(self,mode="normal"):
         self.reader=True
@@ -141,9 +155,15 @@ class CaptureLab(WriteLab):
                 self.inspect_running(unit,proc,argv)
                 pid=self.show(unit,"MainPID")
                 require(pid.isdecimal() and int(pid)>1,"old writer missing")
+                require(self.show(unit,"KillMode")=="control-group","old unit kill boundary")
+                cgroup=self.show(unit,"ControlGroup")
+                require(cgroup=="/system.slice/"+unit,"unexpected old unit cgroup")
                 root("systemctl","stop",unit)
                 proc.communicate(timeout=10)
-                require(proc.returncode!=0,"old writer unexpectedly completed")
+                require(proc.poll() is not None,"old launcher did not exit")
+                events=Path("/sys/fs/cgroup")/cgroup.lstrip("/")/"cgroup.events"
+                if events.exists():
+                    require("populated 0" in events.read_text().splitlines(),"old cgroup populated")
                 state=self.show(unit,"LoadState")
                 require(state=="not-found" or (state=="loaded" and
                         self.show(unit,"MainPID")=="0" and
@@ -206,14 +226,22 @@ def qualify_recovery(site,expected,source,backup_source,backup_sha):
         new=RestoreLab(site,expected,source)
         try:
             new.setup()
-            require((new.writer_uid,new.reader_uid,new.group_gid)!=old_ids,"roles not remapped")
+            require(not set((new.writer_uid,new.reader_uid,new.group_gid))&set(old_ids),
+                    "roles not remapped")
             active=new.config
             root("rm","--",active)
             new.config=new.maintenance_config
             for name,raw in data.items():
                 rel=name.removeprefix("synthetic-data/")
                 require((restored/rel).read_bytes()==raw,"independent clean restore drift")
-                new.install(new.wdata/rel,raw,new.writer_uid,new.group_gid,"0640")
+                target=new.wdata/rel
+                new.install(target,raw,new.writer_uid,new.group_gid,"0640")
+                expected_meta=f"{new.writer_uid} {new.group_gid} 640 1 {len(raw)}"
+                require(root("stat","-c","%u %g %a %h %s",target).stdout.decode().strip()==expected_meta,
+                        "remapped file metadata")
+            for directory in (new.docs,new.journal,new.receipts):
+                require(root("stat","-c","%u %g %a",directory).stdout.decode().strip()==
+                        f"{new.writer_uid} {new.group_gid} 750","remapped directory metadata")
             require(new.cli("replace_document",req)=={"ok":False,"error":"DENIED"},"maintenance write")
             require(new.cli("rotate_generation",{"expected_state_sha256":"0"*64})
                     =={"ok":False,"error":"LOCKED"},"rotation hid pending")

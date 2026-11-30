@@ -4,7 +4,7 @@ import tarfile
 import tempfile
 from pathlib import Path
 import unittest
-from recovery_archive import local_capture,verify_archive,restore_data,sha
+from recovery_archive import local_capture,verify_archive,restore_data,sha,capture_subset
 
 
 def fixture():
@@ -78,6 +78,9 @@ def make_archive(archive):
 raise RuntimeError("top level must not execute")
 """
         root=Path("/synthetic/synthetic-data")
+        subset=capture_subset(source,sha(source))
+        self.assertNotIn(b"top level must not execute",subset)
+        self.assertEqual(capture_subset(subset,sha(subset)),subset)
         capture=local_capture(source,sha(source),root)
         self.assertEqual(capture("test"),("synthetic-data",1,"test"))
         with self.assertRaises(RuntimeError):local_capture(source,"0"*64,root)
