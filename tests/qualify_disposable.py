@@ -537,12 +537,23 @@ def run_full_suite():
 
 
 def main():
-    require(sys.argv[1:]==["--disposable"] and
+    args=sys.argv[1:]
+    recovery=(len(args)==5 and args[:2]==["--disposable","--backup-source"] and args[3]=="--backup-sha")
+    require((args==["--disposable"] or recovery) and
             os.environ.get("GITHUB_ACTIONS")=="true" and
             os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted" and
             os.geteuid()!=0 and sys.platform=="linux" and
             platform.machine()=="x86_64" and sys.version_info[:2]==(3,12),
             "disposable hosted Linux qualification only")
+    if recovery:
+        path=Path(args[2])
+        require(path.is_absolute() and not path.is_symlink() and path.is_file()
+                and not path.resolve().is_relative_to(REPO) and path.stat().st_size<=128*1024,
+                "external Backup input outside checkout required")
+        backup_source=path.read_bytes()
+        backup_sha=args[4]
+        require(re.fullmatch(r"[a-f0-9]{64}",backup_sha) and
+                hashlib.sha256(backup_source).hexdigest()==backup_sha,"external Backup identity")
     revision=command(["git","rev-parse","HEAD"]).stdout.decode().strip()
     require(re.fullmatch(r"[0-9a-f]{40}",revision),"source revision unknown")
     command(["git","diff","--quiet","HEAD","--"])
@@ -581,6 +592,11 @@ def main():
     finally:
         write_lab.cleanup()
     print("G2_DISPOSABLE_QUALIFICATION_PASS")
+    if recovery:
+        from qualify_recovery import qualify_recovery
+        qualify_recovery(site,expected,source,backup_source,backup_sha)
+    else:
+        print("G3_NOT_RUN external Backup input not supplied")
 
 
 if __name__=="__main__":

@@ -64,6 +64,7 @@ def verify_archive(raw,expected_sha,expected):
             sha(raw)==expected_sha,"archive identity")
     require(type(expected) is dict and 0<len(expected)<=MAX_MEMBERS,
             "expected inventory")
+    require(sum(v[4] for v in expected.values())<=MAX_ARCHIVE,"expanded fixture limit")
     seen=set()
     result={}
     with tarfile.open(fileobj=io.BytesIO(raw),mode="r:gz") as archive:

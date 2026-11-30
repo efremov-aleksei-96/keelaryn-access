@@ -28,7 +28,7 @@ HIDDEN=b"protected synthetic\n"
 PROBE=r"""
 import errno,fcntl,json,os,socket,sys
 from pathlib import Path
-docs,journal,config,lock,hidden,src,deps,mode,dev,ino=sys.argv[1:]
+docs,journal,config,lock,hidden,src,deps,mode,dev,ino,writer,reader,group=sys.argv[1:]
 def denied(path,flags):
     try: fd=os.open(path,flags)
     except OSError as e: return e.errno in (errno.EACCES,errno.EPERM,errno.EROFS,errno.ENOENT)
@@ -41,8 +41,8 @@ def ro(path): return bool(os.statvfs(path).f_flag & os.ST_RDONLY)
 st=os.stat(lock)
 status=dict(l.split(":",1) for l in Path("/proc/self/status").read_text().splitlines() if ":" in l)
 checks={
- "uid":os.geteuid()==(45000 if mode=="writer" else 45002),
- "gid":os.getegid()==45001,
+ "uid":os.geteuid()==int(writer if mode=="writer" else reader),
+ "gid":os.getegid()==int(group),
  "capabilities":all(int(status[k].strip(),16)==0 for k in ("CapEff","CapBnd","CapPrm")),
  "no_new_privs":status["NoNewPrivs"].strip()=="1",
  "lock_inode":(st.st_dev,st.st_ino)==(int(dev),int(ino)),
@@ -109,12 +109,12 @@ def writable_mounts(raw, paths):
                 and "-" in rows[0], "actual writable bind")
 
 
-def document_metadata(raw):
+def document_metadata(raw,writer=WRITER,group=GROUP):
     fields=raw.decode("ascii").split()
     require(len(fields)==6 and all(re.fullmatch(r"[0-9]+",x) for x in fields),
             "document stat format")
     uid,gid,mode,links,inode,size=map(int,fields)
-    require((uid,gid,mode,links)==(WRITER,GROUP,640,1) and inode>0 and size>=0,
+    require((uid,gid,mode,links)==(writer,group,640,1) and inode>0 and size>=0,
             "published metadata")
     return inode,size
 
@@ -133,6 +133,8 @@ def account_identity(raw,kind,name,identity,group=None):
 class WriteLab(Lab):
     # /run is normally tmpfs; write qualification requires a disk-backed FS.
     stage_parent=Path("/var/lib")
+    writer_uid,reader_uid,group_gid=WRITER,READER,GROUP
+    data_name="wdata"
 
     def __init__(self,site,expected,source):
         super().__init__(site,expected,source)
@@ -143,9 +145,9 @@ class WriteLab(Lab):
         self.created_accounts=[]
 
     def provision_accounts(self):
-        identities=(("group",self.group_name,GROUP),
-                    ("passwd",self.writer_name,WRITER),
-                    ("passwd",self.reader_name,READER))
+        identities=(("group",self.group_name,self.group_gid),
+                    ("passwd",self.writer_name,self.writer_uid),
+                    ("passwd",self.reader_name,self.reader_uid))
         for kind,name,identity in identities:
             for key in (name,str(identity)):
                 require(command(["getent",kind,key],check=False).returncode==2,
@@ -155,12 +157,12 @@ class WriteLab(Lab):
             if kind=="group":
                 root("groupadd","--gid",identity,name)
             else:
-                root("useradd","--uid",identity,"--gid",GROUP,"--no-create-home",
+                root("useradd","--uid",identity,"--gid",self.group_gid,"--no-create-home",
                      "--home-dir","/nonexistent","--shell","/usr/sbin/nologin",
                      "--no-log-init",name)
             self.created_accounts.append((kind,name,identity))
             for key in (name,str(identity)):
-                account_identity(command(["getent",kind,key]).stdout,kind,name,identity,GROUP)
+                account_identity(command(["getent",kind,key]).stdout,kind,name,identity,self.group_gid)
 
     def setup(self):
         require(os.environ.get("GITHUB_ACTIONS")=="true"
@@ -171,7 +173,7 @@ class WriteLab(Lab):
         fs=command(["findmnt","-n","-o","FSTYPE","-T",str(self.stage)]).stdout.decode().strip()
         require(fs in ("ext4","xfs"),"disk-backed local qualification filesystem required")
         print(json.dumps({"g2_filesystem":fs}))
-        self.wdata=self.stage/"wdata"
+        self.wdata=self.stage/self.data_name
         self.coord=self.stage/"coord"
         self.docs=self.wdata/"docs"
         self.journal=self.wdata/"journal"
@@ -179,21 +181,21 @@ class WriteLab(Lab):
         self.config=self.wdata/"config.json"
         self.lock=self.coord/"access.lock"
         root("install","-d","-o","0","-g","0","-m","0755","--",self.wdata,self.coord)
-        root("install","-d","-o",WRITER,"-g",GROUP,"-m","0750","--",
+        root("install","-d","-o",self.writer_uid,"-g",self.group_gid,"-m","0750","--",
              self.docs,self.journal,self.receipts)
         self.install(self.lock,b"",0,0,"0444")
         lock=self.lock.stat()
         self.lock_identity=(lock.st_dev,lock.st_ino)
-        self.install(self.docs/"sample.md",OLD,WRITER,GROUP,"0640")
+        self.install(self.docs/"sample.md",OLD,self.writer_uid,self.group_gid,"0640")
         self.outside=self.wdata/"outside.md"
         self.install(self.outside,b"outside synthetic\n",0,0,"0666")
         self.install(self.journal/"generation.json",json.dumps({
             "schema":"keelaryn-access.generation.v1","generation":GEN
-        }).encode(),WRITER,GROUP,"0640")
+        }).encode(),self.writer_uid,self.group_gid,"0640")
         settings={
             "schema":"keelaryn-access.synthetic-recovery.v1","root":str(self.docs),
             "expected_generation":GEN,"maintenance":False,
-            "allow":["sample.md"],"uid":WRITER,"gid":GROUP,"dir_mode":"0750",
+            "allow":["sample.md"],"uid":self.writer_uid,"gid":self.group_gid,"dir_mode":"0750",
             "file_mode":"0640","owner":"synthetic","journal":str(self.journal),
             "lock":str(self.lock),"lock_dev":lock.st_dev,"lock_ino":lock.st_ino
         }
@@ -236,10 +238,10 @@ class WriteLab(Lab):
             ("Group",self.group_name))
 
     def observe_payload(self,pid,uid,status):
-        require(uid==(READER if self.reader else WRITER),"actual writer/reader UID")
+        require(uid==(self.reader_uid if self.reader else self.writer_uid),"actual writer/reader UID")
         fields=dict(l.split(":",1) for l in status.splitlines() if ":" in l)
-        require(fields["Gid"].split()==[str(GROUP)]*4,"actual group identity")
-        require(set(fields["Groups"].split())<={str(GROUP)},"unexpected supplementary group")
+        require(fields["Gid"].split()==[str(self.group_gid)]*4,"actual group identity")
+        require(set(fields["Groups"].split())<={str(self.group_gid)},"unexpected supplementary group")
         mounts=root("cat","/proc/"+pid+"/mountinfo").stdout.decode()
         ro=(self.fixture,self.stage/"src",self.stage/"deps",self.coord,self.config)
         readonly_mounts(mounts,ro+((self.docs,self.journal) if self.reader else ()))
@@ -251,7 +253,7 @@ class WriteLab(Lab):
     def document(self):
         path=self.docs/"sample.md"
         before=root("stat","-c","%u %g %a %h %i %s",path).stdout
-        inode,size=document_metadata(before)
+        inode,size=document_metadata(before,self.writer_uid,self.group_gid)
         require(size<=2*1024*1024,"unexpected document size")
         raw=root("dd","if="+str(path),"iflag=nofollow,nonblock","bs=65536",
                  "count=33","status=none").stdout
@@ -287,7 +289,7 @@ class WriteLab(Lab):
             _,argv=self.launch("-c",PROBE,str(self.docs),str(self.journal),str(self.config),
                                str(self.lock),str(self.private/"hidden.md"),str(self.stage/"src"),
                                str(self.stage/"deps"),"reader" if reader else "writer",
-                               *map(str,self.lock_identity))
+                               *map(str,self.lock_identity),str(self.writer_uid),str(self.reader_uid),str(self.group_gid))
             rows=[json.loads(l) for l in command(argv,timeout=25).stdout.splitlines()]
             required={"uid","gid","capabilities","no_new_privs","lock_inode","config_code_lock_ro",
                       "outside_denied","config_write_denied","lock_write_denied","outside_write_denied","ipv4_denied",
@@ -425,7 +427,7 @@ class WriteLab(Lab):
         for kind,name,identity in reversed(self.created_accounts):
             require(re.fullmatch(r"ag[wrg][0-9a-f]{16}",name) is not None,
                     "unsafe synthetic account name")
-            account_identity(command(["getent",kind,name]).stdout,kind,name,identity,GROUP)
+            account_identity(command(["getent",kind,name]).stdout,kind,name,identity,self.group_gid)
             root("groupdel" if kind=="group" else "userdel",name)
             for key in (name,str(identity)):
                 require(command(["getent",kind,key],check=False).returncode==2,
