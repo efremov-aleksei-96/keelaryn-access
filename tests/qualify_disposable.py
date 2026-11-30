@@ -532,8 +532,8 @@ def run_full_suite():
     suite=unittest.defaultTestLoader.discover(str(REPO/"tests"))
     result=unittest.TextTestRunner(verbosity=2).run(suite)
     # Exact G1/G2 inventory plus the G3 diagnostics; not G3 qualification.
-    require_full_suite(result,81)
-    print("G3_FULL_REGRESSION_PASS 81/81")
+    require_full_suite(result,85)
+    print("G3_FULL_REGRESSION_PASS 85/85")
 
 
 def main():
