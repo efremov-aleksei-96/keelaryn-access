@@ -190,12 +190,17 @@ class WriteLab(Lab):
         self.install(self.journal/"generation.json",json.dumps({
             "schema":"keelaryn-access.generation.v1","generation":GEN
         }).encode(),WRITER,GROUP,"0640")
-        self.install(self.config,json.dumps({
-            "schema":"keelaryn-access.synthetic-write.v1","root":str(self.docs),
+        settings={
+            "schema":"keelaryn-access.synthetic-recovery.v1","root":str(self.docs),
+            "expected_generation":GEN,"maintenance":False,
             "allow":["sample.md"],"uid":WRITER,"gid":GROUP,"dir_mode":"0750",
             "file_mode":"0640","owner":"synthetic","journal":str(self.journal),
             "lock":str(self.lock),"lock_dev":lock.st_dev,"lock_ino":lock.st_ino
-        }).encode(),0,0,"0644")
+        }
+        self.install(self.config,json.dumps(settings).encode(),0,0,"0644")
+        self.maintenance_config=self.wdata/"maintenance.json"
+        self.install(self.maintenance_config,json.dumps({**settings,"maintenance":True}).encode(),0,0,"0644")
+        self.maintenance_bytes=self.maintenance_config.read_bytes()
         self.fixed={p:tree_identity(p) for p in (self.stage/"src",self.stage/"deps",
                                                 self.fixture,self.private,self.coord)}
         self.config_bytes=self.config.read_bytes()
@@ -309,9 +314,14 @@ class WriteLab(Lab):
         pending=self.status(request)["pending"]
         require(pending is not None and pending["request_id"]==request["request_id"],
                 "expected pending absent")
-        return self.cli("recover_transaction",{"generation":GEN,
-                        "request_id":request["request_id"],"fingerprint":pending["fingerprint"],
-                        "action":action})
+        original=self.config
+        self.config=self.maintenance_config
+        try:
+            return self.cli("recover_transaction",{"generation":GEN,
+                            "request_id":request["request_id"],"fingerprint":pending["fingerprint"],
+                            "action":action})
+        finally:
+            self.config=original
 
     def qualify(self):
         self.expected_receipts={}
@@ -399,6 +409,7 @@ class WriteLab(Lab):
         require(backup["receipts"][cancelled["request_id"]+".json"]["result"]=="cancelled",
                 "backup cancellation receipt")
         require(self.config.read_bytes()==self.config_bytes and
+                self.maintenance_config.read_bytes()==self.maintenance_bytes and
                 self.outside.read_bytes()==self.outside_bytes,"trusted config/outside drift")
         require(all(tree_identity(p)==h for p,h in self.fixed.items()),"protected/source drift")
         verify_payload(self.stage/"src",self.source)

@@ -105,7 +105,7 @@ def load_scope(config_path):
     config = strict_json(raw, MAX_CONFIG)
     common = {"schema", "root", "allow", "uid", "gid", "dir_mode", "file_mode"}
     recovery = config.get("schema")==RECOVERY_SCHEMA
-    write = config.get("schema") in (WRITE_SCHEMA,RECOVERY_SCHEMA)
+    write = recovery
     extra = {"owner","journal","lock","lock_dev","lock_ino"} if write else set()
     if recovery:
         extra |= {"expected_generation","maintenance"}
@@ -113,7 +113,7 @@ def load_scope(config_path):
         if not matches(IDENT,config.get("expected_generation")) or type(config.get("maintenance")) is not bool:
             raise AccessError("INVALID")
     if (set(config) != common|extra
-            or config["schema"] not in (SCHEMA,WRITE_SCHEMA,RECOVERY_SCHEMA) or type(config["allow"]) is not list
+            or config["schema"] not in (SCHEMA,RECOVERY_SCHEMA) or type(config["allow"]) is not list
             or config["dir_mode"] not in ("0700", "0750", "0755")
             or config["file_mode"] not in ("0600", "0640", "0644")):
         raise AccessError("INVALID")

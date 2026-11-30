@@ -118,3 +118,23 @@ class RecoveryTests(unittest.TestCase):
             with self.assertRaisesRegex(AccessError,"^BUSY$"):
                 capture_under_lock("/synthetic/lock",1,2,archive,"archive")
         self.assertEqual(len(events),3)
+
+    def test_same_maintenance_object_cannot_rotate_twice(self):
+        j=self.journal()
+        result=rotate(j,inventory(j)["state_sha256"])
+        with self.assertRaisesRegex(AccessError,"^LOCKED$"):
+            rotate(j,result["state_sha256"])
+
+    def test_legacy_unbound_configuration_rejected(self):
+        from keelaryn_access.interface import load_scope,WRITE_SCHEMA
+        from keelaryn_access.write_core import encoded
+        from pathlib import Path
+        config=Path(self.f.temp.name)/"legacy.json"
+        config.write_bytes(encoded({"schema":WRITE_SCHEMA,"root":str(self.f.docs),
+            "allow":["sample.md"],"uid":os.geteuid(),"gid":os.getegid(),
+            "dir_mode":"0750","file_mode":"0640","owner":"synthetic",
+            "journal":str(self.f.journal),"lock":self.old.lock,
+            "lock_dev":self.old.lock_dev,"lock_ino":self.old.lock_ino}))
+        config.chmod(0o600)
+        with self.assertRaisesRegex(AccessError,"^INVALID$"):
+            load_scope(str(config))

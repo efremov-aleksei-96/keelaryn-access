@@ -61,6 +61,7 @@ def recovery_inventory(scope):
 
 def rotate(journal,expected_state_sha256):
     require(journal.scope.maintenance,"DENIED")
+    require(journal.scope.expected_generation==journal.generation,"LOCKED")
     require(matches(SHA,expected_state_sha256),"INVALID")
     before=inventory(journal,sync=True)
     require(before["state_sha256"]==expected_state_sha256,"CHANGED")
