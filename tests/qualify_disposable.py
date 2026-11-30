@@ -23,6 +23,7 @@ import time
 import uuid
 import unittest
 import zipfile
+import qualification_diagnostics as diag
 
 REPO = Path(__file__).resolve().parents[1]
 LOCK = REPO / "requirements-g1-linux-cp312-x86_64.txt"
@@ -32,16 +33,14 @@ SAMPLE = b"disposable G1 needle\n"
 
 def require(condition, reason):
     if not condition:
-        raise RuntimeError(reason)
+        raise diag.PolicyFailure(reason)
 
 
 def command(argv, *, check=True, timeout=25, input=None):
     result = subprocess.run(argv, env=ENV, cwd=REPO, input=input,
                             capture_output=True, timeout=timeout)
     if check and result.returncode:
-        detail=result.stderr.decode("utf-8",errors="replace")[:512]
-        raise RuntimeError("synthetic command failed: "+Path(argv[0]).name+
-                           " rc="+str(result.returncode)+" stderr="+repr(detail))
+        raise diag.CommandFailure("synthetic command failed")
     return result
 
 
@@ -277,6 +276,8 @@ raise SystemExit(0 if all(checks.values()) else 1)
 
 
 class Lab:
+    lab_id="G1"
+    diagnostic_context="G1"
     stage_parent = Path("/run")
 
     def __init__(self, site, expected, source):
@@ -338,8 +339,8 @@ class Lab:
     def show(self, unit, prop):
         result = root("systemctl", "show", "--property="+prop, "--value", unit, check=False)
         value = result.stdout.decode("utf-8", errors="strict").strip()
-        require(result.returncode == 0 or (prop == "LoadState" and value == "not-found"),
-                "unit observation failed")
+        if not (result.returncode == 0 or (prop == "LoadState" and value == "not-found")):
+            raise diag.CommandFailure("unit observation failed")
         return value
 
     def launch(self, *args, lifetime=45):
@@ -372,71 +373,121 @@ class Lab:
                 ("MemoryMax","268435456"),("TasksMax","32"))
 
     def observe_payload(self, pid, uid, status):
-        readonly_mounts(root("cat", "/proc/"+pid+"/mountinfo").stdout.decode(),
-                        (self.fixture, self.stage/"src", self.stage/"deps"))
+        self.check_mounts(pid,(self.fixture,self.stage/"src",self.stage/"deps"))
+
+    def check_mounts(self,pid,paths):
+        with self.observation("MOUNTINFO_READ"):
+            raw=root("cat","/proc/"+pid+"/mountinfo").stdout
+        with diag.guard(self.diagnostic_context,"MOUNTINFO_PARSE",getattr(self,"_failure_observation",None),override="INVALID"):
+            mounts=raw.decode()
+            # Same structural guard as readonly_mounts; never skip its actual policy check.
+            for line in mounts.splitlines():
+                parts=line.split()
+                require(len(parts)>6 and "-" in parts,"invalid mountinfo")
+        with self.observation("RO_MOUNT_POLICY"):
+            readonly_mounts(mounts,paths)
+        return mounts
+
+    def observation(self,operation):
+        return diag.guard(self.diagnostic_context,operation,
+                          getattr(self,"_failure_observation",None))
 
     def inspect_running(self, unit, process, argv):
         deadline = time.monotonic()+5
-        while time.monotonic() < deadline:
-            require(process.poll() is None, "launcher exited before observation")
-            pid = self.show(unit, "MainPID")
-            if pid.isdigit() and int(pid)>1:
-                prefix="/proc/"+pid
-                executable=root("readlink",prefix+"/exe").stdout.decode().strip()
-                cmdline=root("cat",prefix+"/cmdline").stdout.split(b"\0")
-                expected=[x.encode() for x in argv[argv.index(self.python):]]+[b""]
-                if executable!=self.python or cmdline!=expected:
-                    time.sleep(0.1)
-                    continue
-                status=root("cat",prefix+"/status").stdout.decode()
-                uid=process_identity(status,root("cat",prefix+"/environ").stdout,
-                                     self.payload_env,os.geteuid())
-                for prop, expected in self.expected_properties():
-                    require(self.show(unit,prop)==expected, "unit property "+prop)
+        pid=None
+        def failure_observation():
+            # No retry of the failed operation, and never claim PID number = identity.
+            launcher="RUNNING" if process.poll() is None else "EXITED"
+            relation="UNKNOWN"
+            remaining=min(1,deadline-time.monotonic())
+            if pid and pid.isdigit() and int(pid)>1 and remaining>0:
                 try:
+                    result=root("systemctl","show","--property=MainPID","--value",unit,
+                                check=False,timeout=remaining)
+                    if result.returncode==0:
+                        current=result.stdout.decode("utf-8",errors="strict").strip()
+                        if current=="0":relation="ABSENT"
+                        elif current.isdigit() and int(current)>1:
+                            relation="SAME_NUMBER" if current==pid else "CHANGED"
+                except Exception:pass
+            return relation,launcher
+        self._failure_observation=failure_observation
+        try:
+            while time.monotonic() < deadline:
+                with self.observation("LAUNCHER"):
+                    if process.poll() is not None:raise diag.Fault("EXITED")
+                with self.observation("PID_QUERY"):
+                    pid=self.show(unit,"MainPID")
+                if pid.isdigit() and int(pid)>1:
+                    prefix="/proc/"+pid
+                    with self.observation("EXE_CMDLINE_READ"):
+                        executable=root("readlink",prefix+"/exe").stdout.decode().strip()
+                        cmdline=root("cat",prefix+"/cmdline").stdout.split(b"\0")
+                    expected=[x.encode() for x in argv[argv.index(self.python):]]+[b""]
+                    if executable!=self.python or cmdline!=expected:
+                        time.sleep(0.1)
+                        continue
+                    with self.observation("STATUS_ENV_READ"):
+                        status=root("cat",prefix+"/status").stdout.decode()
+                        raw_env=root("cat",prefix+"/environ").stdout
+                    with self.observation("IDENTITY_POLICY"):
+                        uid=process_identity(status,raw_env,self.payload_env,os.geteuid())
+                    for prop, expected in self.expected_properties():
+                        with self.observation("UNIT_PROPERTY_READ"):
+                            actual=self.show(unit,prop)
+                        with self.observation("UNIT_PROPERTY_POLICY"):
+                            require(actual==expected,"unit property")
                     self.observe_payload(pid,uid,status)
-                except RuntimeError:
-                    print(json.dumps({"observation_failure":unit,"observed_pid":pid,
-                                      "current_pid":self.show(unit,"MainPID"),
-                                      "unit_result":self.show(unit,"Result"),
-                                      "launcher_rc":process.poll()}),flush=True)
-                    raise
-                net = root("readlink", "/proc/"+pid+"/ns/net").stdout.decode().strip()
-                require(net and net != os.readlink("/proc/self/ns/net"), "payload network namespace")
-                require(self.show(unit,"MainPID")==pid and process.poll() is None,
-                        "payload identity drift")
-                print(json.dumps({"observed_nonroot_unit":unit,"uid":uid,
-                                  "actual_interpreter":True,"exact_environment":True,
-                                  "mount_policy":True,"separate_network":True}))
-                return
-            time.sleep(0.1)
-        raise RuntimeError("no independently observed payload")
+                    with self.observation("NETNS_READ"):
+                        net=root("readlink","/proc/"+pid+"/ns/net").stdout.decode().strip()
+                        own_net=os.readlink("/proc/self/ns/net")
+                    with self.observation("NETNS_POLICY"):
+                        require(net and net!=own_net,"payload network namespace")
+                    with self.observation("PID_STABILITY"):
+                        require(self.show(unit,"MainPID")==pid and process.poll() is None,
+                                "payload identity drift")
+                    print(json.dumps({"lab":self.lab_id,"observed_nonroot_unit":unit,"uid":uid,
+                                      "actual_interpreter":True,"exact_environment":True,
+                                      "mount_policy":True,"separate_network":True}))
+                    return
+                time.sleep(0.1)
+            with self.observation("IDENTITY_WAIT"):
+                raise diag.Fault("TIMEOUT")
+        finally:
+            del self._failure_observation
 
     def cli(self, name, args):
-        unit, argv = self.launch("-m","keelaryn_access.cli","--config",str(self.config))
-        request = json.dumps({"tool":name,"arguments":args}).encode()+b"\n"
-        with subprocess.Popen(argv, env=ENV, cwd=REPO, stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
-            try:
-                self.inspect_running(unit,proc,argv)
-                out,_ = proc.communicate(input=request,timeout=15)
-                result=json.loads(out)
-                require(proc.returncode==(0 if result["ok"] else 1), "CLI result/exit conflict")
-                return result
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
+        op=getattr(self,"cli_operation","CLI")
+        with diag.guard(self.diagnostic_context,op):
+            unit, argv = self.launch("-m","keelaryn_access.cli","--config",str(self.config))
+            request = json.dumps({"tool":name,"arguments":args}).encode()+b"\n"
+            with diag.managed(subprocess.Popen(argv, env=ENV, cwd=REPO, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE),self.diagnostic_context,op,"CLIENT_CLEANUP") as proc:
+                try:
+                    self.inspect_running(unit,proc,argv)
+                    out,_ = proc.communicate(input=request,timeout=15)
+                    result=json.loads(out)
+                    require(proc.returncode==(0 if result["ok"] else 1), "CLI result/exit conflict")
+                    return result
+                except Exception as exc:
+                    if diag.ACTIVE:diag.ACTIVE.capture(exc,self.diagnostic_context,op)
+                    raise
+                finally:
+                    with diag.guard(self.diagnostic_context,"CLIENT_CLEANUP"):
+                        if proc.poll() is None:
+                            proc.kill()
 
     def qualify(self):
         from test_mcp_wire import WireClient
-        _, argv = self.launch("-c",PROBE,str(self.docs/"sample.md"),str(self.config),
-                              str(self.private/"hidden.md"),str(self.stage/"src"),
-                              str(self.stage/"deps"),os.readlink("/proc/self/ns/net"))
-        observed = json.loads(command(argv,timeout=25).stdout)
-        required = {"uid","no_new_privs","no_capabilities","read_only_mounts","allowed_positive",
-                    "write_denied","protected_denied","ipv4_denied","ipv6_denied","separate_network","clean_env"}
-        require(set(observed)==required and all(v is True for v in observed.values()), "independent OS probe")
-        print(json.dumps({"isolation_probe":observed},sort_keys=True))
+        with diag.guard("G1","PROBE"):
+            _, argv = self.launch("-c",PROBE,str(self.docs/"sample.md"),str(self.config),
+                                  str(self.private/"hidden.md"),str(self.stage/"src"),
+                                  str(self.stage/"deps"),os.readlink("/proc/self/ns/net"))
+            observed = json.loads(command(argv,timeout=25).stdout)
+            required = {"uid","no_new_privs","no_capabilities","read_only_mounts","allowed_positive",
+                        "write_denied","protected_denied","ipv4_denied","ipv6_denied","separate_network","clean_env"}
+            require(set(observed)==required and all(v is True for v in observed.values()), "independent OS probe")
+            print(json.dumps({"isolation_probe":observed},sort_keys=True))
         cases = [
             ("list_documents",{},None),
             ("read_document",{"path":"sample.md"},None),
@@ -445,8 +496,10 @@ class Lab:
             ("read_document",{"path":"../private/hidden.md"},"INVALID"),
             ("list_documents",{"root":str(self.private)},"INVALID"),
         ]
-        unit, argv = self.launch("-m","keelaryn_access.mcp_stdio","--config",str(self.config))
-        client = WireClient(argv,ENV,REPO)
+        with diag.guard("G1","LAUNCH"):
+            unit, argv = self.launch("-m","keelaryn_access.mcp_stdio","--config",str(self.config))
+            client = WireClient(argv,ENV,REPO)
+            client.diagnostic_context="G1"
         try:
             self.inspect_running(unit,client.proc,argv)
             client.initialize()
@@ -474,27 +527,39 @@ class Lab:
                 elif name=="search_documents" and expected:
                     require(mcp["result"]=={"matches":[{"path":"sample.md","sha256":hashlib.sha256(SAMPLE).hexdigest()}],"truncated":False},
                             "independent search")
-            client.close(require_success=True)
+            with diag.guard("G1","CLIENT_CLEANUP"):
+                client.close(require_success=True)
+        except Exception as exc:
+            if diag.ACTIVE:diag.ACTIVE.capture(exc,"G1","WIRE")
+            raise
         finally:
-            client.close()
+            with diag.guard("G1","CLIENT_CLEANUP"):client.close()
         # Explicit timeout, not a failed startup, is the negative control.
-        unit, argv = self.launch("-m","keelaryn_access.cli","--config",str(self.config),lifetime=8)
-        with subprocess.Popen(argv,env=ENV,cwd=REPO,stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE,stderr=subprocess.PIPE) as proc:
-            try:
-                self.inspect_running(unit,proc,argv)
-                code=proc.wait(timeout=18)
-                require(code!=0 and self.show(unit,"Result")=="timeout"
-                        and self.show(unit,"MainPID")=="0", "stall did not time out")
-                require(bool(select.select([proc.stdout],[],[],2)[0])
-                        and os.read(proc.stdout.fileno(),1)==b"", "unexpected stalled request result")
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
+        self.qualify_stall()
         verify_payload(self.stage/"deps", self.expected)
         verify_payload(self.stage/"src",self.source)
         require(tree_identity(self.stage)==self.before,"disposable source/data changed")
         print(json.dumps({"cli_mcp_cases":len(cases),"stall":"timeout","unchanged":True}))
+
+    def qualify_stall(self):
+        with diag.guard("G1","STALL"):
+            unit, argv = self.launch("-m","keelaryn_access.cli","--config",str(self.config),lifetime=8)
+            with diag.managed(subprocess.Popen(argv,env=ENV,cwd=REPO,stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE,stderr=subprocess.PIPE),"G1","STALL","CLIENT_CLEANUP") as proc:
+                try:
+                    self.inspect_running(unit,proc,argv)
+                    code=proc.wait(timeout=18)
+                    require(code!=0 and self.show(unit,"Result")=="timeout"
+                            and self.show(unit,"MainPID")=="0", "stall did not time out")
+                    require(bool(select.select([proc.stdout],[],[],2)[0])
+                            and os.read(proc.stdout.fileno(),1)==b"", "unexpected stalled request result")
+                except Exception as exc:
+                    if diag.ACTIVE:diag.ACTIVE.capture(exc,"G1","STALL")
+                    raise
+                finally:
+                    with diag.guard("G1","CLIENT_CLEANUP"):
+                        if proc.poll() is None:
+                            proc.kill()
 
     def cleanup(self):
         # Never touch unnamed units or a directory not created by this lab.
@@ -532,8 +597,7 @@ def run_full_suite():
     suite=unittest.defaultTestLoader.discover(str(REPO/"tests"))
     result=unittest.TextTestRunner(verbosity=2).run(suite)
     # Exact G1/G2 inventory plus the G3 diagnostics; not G3 qualification.
-    require_full_suite(result,90)
-    print("G3_FULL_REGRESSION_PASS 90/90")
+    require_full_suite(result,diag.TEST_COUNT)
 
 
 def main():
@@ -545,26 +609,31 @@ def main():
             os.geteuid()!=0 and sys.platform=="linux" and
             platform.machine()=="x86_64" and sys.version_info[:2]==(3,12),
             "disposable hosted Linux qualification only")
-    if recovery:
-        path=Path(args[2])
-        require(path.is_absolute() and not path.is_symlink() and path.is_file()
-                and not path.resolve().is_relative_to(REPO) and path.stat().st_size<=128*1024,
-                "external Backup input outside checkout required")
-        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
-        try:
-            before=os.fstat(fd)
-            require(stat.S_ISREG(before.st_mode) and before.st_nlink==1 and
-                    0<before.st_size<=128*1024,"external input identity")
-            with os.fdopen(os.dup(fd),"rb") as stream:
-                backup_source=stream.read(128*1024+1)
-            after=os.fstat(fd)
-            require((before.st_dev,before.st_ino,before.st_size,before.st_ctime_ns)==
-                    (after.st_dev,after.st_ino,after.st_size,after.st_ctime_ns) and
-                    len(backup_source)==before.st_size,"external input changed")
-        finally:os.close(fd)
-        backup_sha=args[4]
-        require(re.fullmatch(r"[a-f0-9]{64}",backup_sha) and
-                hashlib.sha256(backup_source).hexdigest()==backup_sha,"external Backup identity")
+    with diag.guard("G3_CAPTURE","INPUT"):
+        if recovery:
+            path=Path(args[2])
+            require(path.is_absolute() and not path.is_symlink() and path.is_file()
+                    and not path.resolve().is_relative_to(REPO) and path.stat().st_size<=128*1024,
+                    "external Backup input outside checkout required")
+            fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+            try:
+                before=os.fstat(fd)
+                require(stat.S_ISREG(before.st_mode) and before.st_nlink==1 and
+                        0<before.st_size<=128*1024,"external input identity")
+                with os.fdopen(os.dup(fd),"rb") as stream:
+                    backup_source=stream.read(128*1024+1)
+                after=os.fstat(fd)
+                require((before.st_dev,before.st_ino,before.st_size,before.st_ctime_ns)==
+                        (after.st_dev,after.st_ino,after.st_size,after.st_ctime_ns) and
+                        len(backup_source)==before.st_size,"external input changed")
+            except Exception as exc:
+                if diag.ACTIVE:diag.ACTIVE.capture(exc,"G3_CAPTURE","INPUT")
+                raise
+            finally:
+                with diag.guard("G3_CAPTURE","CLIENT_CLEANUP"):os.close(fd)
+            backup_sha=args[4]
+            require(re.fullmatch(r"[a-f0-9]{64}",backup_sha) and
+                    hashlib.sha256(backup_source).hexdigest()==backup_sha,"external Backup identity")
     revision=command(["git","rev-parse","HEAD"]).stdout.decode().strip()
     require(re.fullmatch(r"[0-9a-f]{40}",revision),"source revision unknown")
     command(["git","diff","--quiet","HEAD","--"])
@@ -586,36 +655,53 @@ def main():
                       "python":platform.python_version(),"libc":platform.libc_ver()}))
     # The full suite must succeed after verifying the installed bytes.
     env={**ENV,"PYTHONPATH":str(REPO/"src"),"PYTHONNOUSERSITE":"1"}
-    subprocess.run([sys.executable,"-B","-c",
+    with diag.guard("SUITE","INVENTORY"):
+        tests=diag.inventory(REPO/"tests")
+        require(len(tests)==diag.TEST_COUNT,"test inventory")
+    with diag.guard("SUITE","COLLECT"):
+        evidence=diag.Evidence(tests,suite=True)
+        rc,problem=diag.collect([sys.executable,"-B","-c",
                     "import sys;sys.path.insert(0,'tests');"
                     "from qualify_disposable import run_full_suite;run_full_suite()"],
-                   cwd=REPO,env=env,timeout=180,check=True)
+                    cwd=REPO,env=env,timeout=180,consumer=evidence.feed)
+        evidence.emit()
+        if not evidence.complete(rc,problem):
+            raise diag.Fault(problem or ("NONZERO" if rc!=0 else "MISSING"))
+        print(f"G3_FULL_REGRESSION_PASS {len(tests)}/{len(tests)}")
     site_after,expected_after=locked_site()
     require(site_after==site and expected_after==expected,"runtime dependency drift")
     require(verify_source(REPO,command(["git","ls-tree","-r","-z",revision,"--","src","tests",
                     "README.md","LICENSE","pyproject.toml",LOCK.name]).stdout)==source,
                     "source drift after regression")
-    lab=Lab(site,expected,source)
+    with diag.guard("G1","SETUP"):
+        lab=Lab(site,expected,source)
     try:
-        lab.setup()
-        lab.qualify()
+        with diag.guard("G1","SETUP"):lab.setup()
+        with diag.guard("G1","VERIFY"):lab.qualify()
     finally:
-        lab.cleanup()
+        with diag.guard("G1","LAB_CLEANUP"):lab.cleanup()
     print("G1_READ_REGRESSION_ISOLATION_PASS")
     from qualify_write import WriteLab
-    write_lab=WriteLab(site,expected,source)
+    with diag.guard("G2","SETUP"):
+        write_lab=WriteLab(site,expected,source)
     try:
-        write_lab.setup()
-        write_lab.qualify()
+        with diag.guard("G2","SETUP"):write_lab.setup()
+        with diag.guard("G2","VERIFY"):write_lab.qualify()
     finally:
-        write_lab.cleanup()
+        with diag.guard("G2","LAB_CLEANUP"):write_lab.cleanup()
     print("G2_DISPOSABLE_QUALIFICATION_PASS")
     if recovery:
         from qualify_recovery import qualify_recovery
-        qualify_recovery(site,expected,source,backup_source,backup_sha)
+        with diag.guard("G3_CAPTURE","VERIFY"):
+            qualify_recovery(site,expected,source,backup_source,backup_sha)
     else:
         print("G3_NOT_RUN external Backup input not supplied")
 
 
 if __name__=="__main__":
-    main()
+    diag.ACTIVE=diag.Reporter()
+    try:
+        with diag.guard("SUITE","INVENTORY"):main()
+    except Exception:
+        sys.exit(1)
+    if diag.ACTIVE.failed:sys.exit(1)

@@ -9,6 +9,7 @@ import time
 
 from keelaryn_access.interface import MAX_FRAME, MAX_WIRE_RESPONSE
 from test_interface import Fixture
+import qualification_diagnostics as diag
 
 
 class WireClient:
@@ -40,10 +41,20 @@ class WireClient:
             if require_success and (self.pending or not select.select([self.proc.stdout], [], [], 2)[0]
                                     or os.read(self.proc.stdout.fileno(), 1)):
                 raise AssertionError("unexpected output after shutdown")
+        except Exception as exc:
+            context=getattr(self,"diagnostic_context",None)
+            if diag.ACTIVE and context:diag.ACTIVE.capture(exc,context,"CLIENT_CLEANUP")
+            raise
         finally:
-            if self.proc.stdout:
-                self.proc.stdout.close()
-            self.err.close()
+            context=getattr(self,"diagnostic_context",None)
+            if context:
+                # Preserve the existing sequence; any exception remains a refusal.
+                with diag.guard(context,"CLIENT_CLEANUP"):
+                    if self.proc.stdout:self.proc.stdout.close()
+                    self.err.close()
+            else:
+                if self.proc.stdout:self.proc.stdout.close()
+                self.err.close()
 
     def send(self, message):
         raw = json.dumps(message, ensure_ascii=True, separators=(",", ":")).encode()+b"\n"

@@ -16,6 +16,7 @@ import tempfile
 from qualify_disposable import (Lab, ENV, REPO, command, require, root,
                                 readonly_mounts, verify_payload, tree_identity)
 from test_mcp_wire import WireClient
+import qualification_diagnostics as diag
 
 WRITER=45000
 GROUP=45001
@@ -131,6 +132,8 @@ def account_identity(raw,kind,name,identity,group=None):
 
 
 class WriteLab(Lab):
+    lab_id="G2"
+    diagnostic_context="G2"
     # /run is normally tmpfs; write qualification requires a disk-backed FS.
     stage_parent=Path("/var/lib")
     writer_uid,reader_uid,group_gid=WRITER,READER,GROUP
@@ -172,7 +175,7 @@ class WriteLab(Lab):
         self.provision_accounts()
         fs=command(["findmnt","-n","-o","FSTYPE","-T",str(self.stage)]).stdout.decode().strip()
         require(fs in ("ext4","xfs"),"disk-backed local qualification filesystem required")
-        print(json.dumps({"g2_filesystem":fs}))
+        print(json.dumps({"lab":self.lab_id,"g2_filesystem":fs}))
         self.wdata=self.stage/self.data_name
         self.coord=self.stage/"coord"
         self.docs=self.wdata/"docs"
@@ -238,17 +241,20 @@ class WriteLab(Lab):
             ("Group",self.group_name))
 
     def observe_payload(self,pid,uid,status):
-        require(uid==(self.reader_uid if self.reader else self.writer_uid),"actual writer/reader UID")
-        fields=dict(l.split(":",1) for l in status.splitlines() if ":" in l)
-        require(fields["Gid"].split()==[str(self.group_gid)]*4,"actual group identity")
-        require(set(fields["Groups"].split())<={str(self.group_gid)},"unexpected supplementary group")
-        mounts=root("cat","/proc/"+pid+"/mountinfo").stdout.decode()
+        with self.observation("IDENTITY_POLICY"):
+            require(uid==(self.reader_uid if self.reader else self.writer_uid),"actual writer/reader UID")
+            fields=dict(l.split(":",1) for l in status.splitlines() if ":" in l)
+            require(fields["Gid"].split()==[str(self.group_gid)]*4,"actual group identity")
+            require(set(fields["Groups"].split())<={str(self.group_gid)},"unexpected supplementary group")
         ro=(self.fixture,self.stage/"src",self.stage/"deps",self.coord,self.config)
-        readonly_mounts(mounts,ro+((self.docs,self.journal) if self.reader else ()))
+        mounts=self.check_mounts(pid,ro+((self.docs,self.journal) if self.reader else ()))
         if not self.reader:
-            writable_mounts(mounts,(self.docs,self.journal))
-        output=root("stat","-Lc","%d %i","/proc/"+pid+"/root"+str(self.lock)).stdout
-        require(tuple(map(int,output.split()))==self.lock_identity,"actual shared lock inode")
+            with self.observation("RW_MOUNT_POLICY"):
+                writable_mounts(mounts,(self.docs,self.journal))
+        with self.observation("LOCK_INODE_READ"):
+            output=root("stat","-Lc","%d %i","/proc/"+pid+"/root"+str(self.lock)).stdout
+        with self.observation("LOCK_INODE_POLICY"):
+            require(tuple(map(int,output.split()))==self.lock_identity,"actual shared lock inode")
 
     def document(self):
         path=self.docs/"sample.md"
@@ -284,28 +290,30 @@ class WriteLab(Lab):
         return receipt
 
     def probe(self,reader=False):
-        self.reader=reader
-        try:
-            _,argv=self.launch("-c",PROBE,str(self.docs),str(self.journal),str(self.config),
-                               str(self.lock),str(self.private/"hidden.md"),str(self.stage/"src"),
-                               str(self.stage/"deps"),"reader" if reader else "writer",
-                               *map(str,self.lock_identity),str(self.writer_uid),str(self.reader_uid),str(self.group_gid))
-            rows=[json.loads(l) for l in command(argv,timeout=25).stdout.splitlines()]
-            required={"uid","gid","capabilities","no_new_privs","lock_inode","config_code_lock_ro",
-                      "outside_denied","config_write_denied","lock_write_denied","outside_write_denied","ipv4_denied",
-                      "ipv6_denied","read_allowed","mount_policy"}
-            required |= {"backup_write_denied","backup_journal_write_denied","backup_lock_acquired"} if reader else {"writer_dac"}
-            require(len(rows)==(2 if reader else 1) and set(rows[-1])==required
-                    and all(v is True for v in rows[-1].values()),"G2 independent OS probe")
-            print(json.dumps({"g2_reader_probe" if reader else "g2_writer_probe":rows[-1]}))
-            return rows[0] if reader else None
-        finally:
-            self.reader=False
+        with diag.guard(self.diagnostic_context,"PROBE"):
+            self.reader=reader
+            try:
+                _,argv=self.launch("-c",PROBE,str(self.docs),str(self.journal),str(self.config),
+                                   str(self.lock),str(self.private/"hidden.md"),str(self.stage/"src"),
+                                   str(self.stage/"deps"),"reader" if reader else "writer",
+                                   *map(str,self.lock_identity),str(self.writer_uid),str(self.reader_uid),str(self.group_gid))
+                rows=[json.loads(l) for l in command(argv,timeout=25).stdout.splitlines()]
+                required={"uid","gid","capabilities","no_new_privs","lock_inode","config_code_lock_ro",
+                          "outside_denied","config_write_denied","lock_write_denied","outside_write_denied","ipv4_denied",
+                          "ipv6_denied","read_allowed","mount_policy"}
+                required |= {"backup_write_denied","backup_journal_write_denied","backup_lock_acquired"} if reader else {"writer_dac"}
+                require(len(rows)==(2 if reader else 1) and set(rows[-1])==required
+                        and all(v is True for v in rows[-1].values()),"G2 independent OS probe")
+                print(json.dumps({"lab":self.lab_id,"g2_reader_probe" if reader else "g2_writer_probe":rows[-1]}))
+                return rows[0] if reader else None
+            finally:
+                self.reader=False
 
     def crash(self,cut,request):
-        _,argv=self.launch("-c",CRASH,str(self.config),cut,json.dumps(request))
-        result=command(argv,check=False,timeout=25)
-        require(result.returncode==77 and result.stdout==b"","crash point not reached")
+        with diag.guard(self.diagnostic_context,"CRASH"):
+            _,argv=self.launch("-c",CRASH,str(self.config),cut,json.dumps(request))
+            result=command(argv,check=False,timeout=25)
+            require(result.returncode==77 and result.stdout==b"","crash point not reached")
 
     def status(self,request):
         out=self.cli("transaction_status",{"request_id":request["request_id"]})
@@ -332,8 +340,10 @@ class WriteLab(Lab):
         a=self.cli("replace_document",first)
         self.receipt(a,first,"committed")
         require(self.document()[0]==first["content"].encode(),"CLI document bytes")
-        unit,argv=self.launch("-m","keelaryn_access.mcp_stdio","--config",str(self.config))
-        client=WireClient(argv,ENV,REPO)
+        with diag.guard("G2","LAUNCH"):
+            unit,argv=self.launch("-m","keelaryn_access.mcp_stdio","--config",str(self.config))
+            client=WireClient(argv,ENV,REPO)
+            client.diagnostic_context="G2"
         try:
             self.inspect_running(unit,client.proc,argv)
             client.initialize()
@@ -362,19 +372,26 @@ class WriteLab(Lab):
                 require(call("replace_document",bad)=={"ok":False,"error":error},
                         "independent write denial")
             require(self.document()[0]==second["content"].encode(),"denial mutated data")
-            client.close(require_success=True)
+            with diag.guard("G2","CLIENT_CLEANUP"):client.close(require_success=True)
+        except Exception as exc:
+            if diag.ACTIVE:diag.ACTIVE.capture(exc,"G2","WIRE")
+            raise
         finally:
-            client.close()
+            with diag.guard("G2","CLIENT_CLEANUP"):client.close()
         # Independent competing process holds the same root-owned inode.
-        fd=os.open(self.lock,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
-        try:
-            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            busy=self.request(3,"blocked")
-            require(self.cli("replace_document",busy)=={"ok":False,"error":"BUSY"},
-                    "common lock not enforced")
-            require(self.document()[0]==second["content"].encode(),"busy mutated data")
-        finally:
-            os.close(fd)
+        with diag.guard("G2","LOCK"):
+            fd=os.open(self.lock,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
+            try:
+                fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                busy=self.request(3,"blocked")
+                require(self.cli("replace_document",busy)=={"ok":False,"error":"BUSY"},
+                        "common lock not enforced")
+                require(self.document()[0]==second["content"].encode(),"busy mutated data")
+            except Exception as exc:
+                if diag.ACTIVE:diag.ACTIVE.capture(exc,"G2","LOCK")
+                raise
+            finally:
+                with diag.guard("G2","CLIENT_CLEANUP"):os.close(fd)
         # Real process death after each publication; reconcile via public CLI.
         for i,cut in enumerate(("pending.json","sample.md","receipt","unlink"),4):
             req=self.request(i,"crash stage "+str(i)+"\n")
@@ -433,4 +450,4 @@ class WriteLab(Lab):
                 require(command(["getent",kind,key],check=False).returncode==2,
                         "synthetic account cleanup not proven")
         self.created_accounts.clear()
-        print("G2_SYNTHETIC_ACCOUNTS_CLEANUP_PASS")
+        print(json.dumps({"lab":self.lab_id,"account_cleanup":True}))

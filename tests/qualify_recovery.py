@@ -8,6 +8,7 @@ import tempfile
 
 from qualify_disposable import ENV, REPO, command, require, root, verify_payload, readonly_mounts
 from qualify_write import WriteLab, GEN
+import qualification_diagnostics as diag
 from recovery_archive import verify_archive, restore_data, sha, qualified_capture_subset
 
 CAPTURE=r"""
@@ -81,6 +82,8 @@ def pending_for(request):
 
 
 class CaptureLab(WriteLab):
+    lab_id="OLD"
+    diagnostic_context="G3_CAPTURE"
     data_name="synthetic-data"
 
     def prepare_capture(self,source,source_sha):
@@ -97,33 +100,37 @@ class CaptureLab(WriteLab):
     def observe_payload(self,pid,uid,status):
         super().observe_payload(pid,uid,status)
         if self.reader:
-            readonly_mounts(root("cat","/proc/"+pid+"/mountinfo").stdout.decode(),
-                            (self.backup_source,self.backup_helper))
+            self.check_mounts(pid,(self.backup_source,self.backup_helper))
 
     def capture(self,mode="normal"):
-        self.reader=True
-        try:
-            unit,argv=self.launch("-c",CAPTURE,str(self.backup_helper),str(self.backup_source),
-                self.backup_sha,str(self.wdata),str(self.lock),*map(str,self.lock_identity),
-                str(self.backup_runlock),mode,lifetime=60)
-            bind=next(i for i,a in enumerate(argv) if a.startswith("--property=BindReadOnlyPaths="))
-            argv[bind]+=" "+str(self.backup_source)+" "+str(self.backup_helper)
-            with subprocess.Popen(argv,env=ENV,cwd=REPO,stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE,stderr=subprocess.PIPE) as proc:
-                try:
-                    self.inspect_running(unit,proc,argv)
-                    out,_=proc.communicate(input=b"x",timeout=40)
-                    require(proc.returncode=={"normal":0,"busy":74,"temporary":75}[mode],
-                            "actual backup capture result")
-                    if mode!="normal":
-                        require(not out,"unexpected archive output")
-                        return None
-                    digest,sep,raw=out.partition(b"\n")
-                    require(sep==b"\n" and digest.decode("ascii")==sha(raw),"capture digest")
-                    return raw,digest.decode("ascii")
-                finally:
-                    if proc.poll() is None:proc.kill()
-        finally:self.reader=False
+        with diag.guard("G3_CAPTURE","CAPTURE"):
+            self.reader=True
+            try:
+                unit,argv=self.launch("-c",CAPTURE,str(self.backup_helper),str(self.backup_source),
+                    self.backup_sha,str(self.wdata),str(self.lock),*map(str,self.lock_identity),
+                    str(self.backup_runlock),mode,lifetime=60)
+                bind=next(i for i,a in enumerate(argv) if a.startswith("--property=BindReadOnlyPaths="))
+                argv[bind]+=" "+str(self.backup_source)+" "+str(self.backup_helper)
+                with diag.managed(subprocess.Popen(argv,env=ENV,cwd=REPO,stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE,stderr=subprocess.PIPE),"G3_CAPTURE","CAPTURE","CLIENT_CLEANUP") as proc:
+                    try:
+                        self.inspect_running(unit,proc,argv)
+                        out,_=proc.communicate(input=b"x",timeout=40)
+                        require(proc.returncode=={"normal":0,"busy":74,"temporary":75}[mode],
+                                "actual backup capture result")
+                        if mode!="normal":
+                            require(not out,"unexpected archive output")
+                            return None
+                        digest,sep,raw=out.partition(b"\n")
+                        require(sep==b"\n" and digest.decode("ascii")==sha(raw),"capture digest")
+                        return raw,digest.decode("ascii")
+                    except Exception as exc:
+                        if diag.ACTIVE:diag.ACTIVE.capture(exc,"G3_CAPTURE","CAPTURE")
+                        raise
+                    finally:
+                        with diag.guard("G3_CAPTURE","CLIENT_CLEANUP"):
+                            if proc.poll() is None:proc.kill()
+            finally:self.reader=False
 
     def expected_archive(self,document,receipt,pending):
         expected={}
@@ -148,42 +155,53 @@ class CaptureLab(WriteLab):
         return expected
 
     def stop_old_writer(self):
-        unit,argv=self.launch("-m","keelaryn_access.cli","--config",str(self.config))
-        with subprocess.Popen(argv,env=ENV,cwd=REPO,stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE,stderr=subprocess.PIPE) as proc:
-            try:
-                self.inspect_running(unit,proc,argv)
-                pid=self.show(unit,"MainPID")
-                require(pid.isdecimal() and int(pid)>1,"old writer missing")
-                require(self.show(unit,"KillMode")=="control-group","old unit kill boundary")
-                cgroup=self.show(unit,"ControlGroup")
-                require(cgroup=="/system.slice/"+unit,"unexpected old unit cgroup")
-                root("systemctl","stop",unit)
-                proc.communicate(timeout=10)
-                require(proc.poll() is not None,"old launcher did not exit")
-                events=Path("/sys/fs/cgroup")/cgroup.lstrip("/")/"cgroup.events"
-                present=root("test","-e",events,check=False).returncode
-                require(present in (0,1),"old cgroup observation failed")
-                if present==0:
-                    require("populated 0" in root("cat",events).stdout.decode().splitlines(),
-                            "old cgroup populated")
-                state=self.show(unit,"LoadState")
-                require(state=="not-found" or (state=="loaded" and
-                        self.show(unit,"MainPID")=="0" and
-                        self.show(unit,"ActiveState")=="inactive"),"old writer not fenced")
-            finally:
-                if proc.poll() is None:proc.kill()
+        prior=self.diagnostic_context
+        self.diagnostic_context="G3_FENCE"
+        try:
+            with diag.guard("G3_FENCE","FENCE"):
+                unit,argv=self.launch("-m","keelaryn_access.cli","--config",str(self.config))
+                with diag.managed(subprocess.Popen(argv,env=ENV,cwd=REPO,stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE,stderr=subprocess.PIPE),"G3_FENCE","FENCE","CLIENT_CLEANUP") as proc:
+                    try:
+                        self.inspect_running(unit,proc,argv)
+                        pid=self.show(unit,"MainPID")
+                        require(pid.isdecimal() and int(pid)>1,"old writer missing")
+                        require(self.show(unit,"KillMode")=="control-group","old unit kill boundary")
+                        cgroup=self.show(unit,"ControlGroup")
+                        require(cgroup=="/system.slice/"+unit,"unexpected old unit cgroup")
+                        root("systemctl","stop",unit)
+                        proc.communicate(timeout=10)
+                        require(proc.poll() is not None,"old launcher did not exit")
+                        events=Path("/sys/fs/cgroup")/cgroup.lstrip("/")/"cgroup.events"
+                        present=root("test","-e",events,check=False).returncode
+                        require(present in (0,1),"old cgroup observation failed")
+                        if present==0:
+                            require("populated 0" in root("cat",events).stdout.decode().splitlines(),
+                                    "old cgroup populated")
+                        state=self.show(unit,"LoadState")
+                        require(state=="not-found" or (state=="loaded" and
+                                self.show(unit,"MainPID")=="0" and
+                                self.show(unit,"ActiveState")=="inactive"),"old writer not fenced")
+                    except Exception as exc:
+                        if diag.ACTIVE:diag.ACTIVE.capture(exc,"G3_FENCE","FENCE")
+                        raise
+                    finally:
+                        with diag.guard("G3_FENCE","CLIENT_CLEANUP"):
+                            if proc.poll() is None:proc.kill()
+        finally:self.diagnostic_context=prior
 
 
 class RestoreLab(WriteLab):
+    lab_id="NEW"
+    diagnostic_context="G3_RESTORE"
     writer_uid,reader_uid,group_gid=45003,45005,45004
 
 
 def qualify_recovery(site,expected,source,backup_source,backup_sha):
-    old=CaptureLab(site,expected,source)
+    with diag.guard("G3_CAPTURE","SETUP"):old=CaptureLab(site,expected,source)
     try:
-        old.setup()
-        old.prepare_capture(backup_source,backup_sha)
+        with diag.guard("G3_CAPTURE","SETUP"):old.setup()
+        with diag.guard("G3_CAPTURE","INPUT"):old.prepare_capture(backup_source,backup_sha)
         old.expected_receipts={}
         initial=old.request(21,"restored synthetic document\n")
         receipt=old.receipt(old.cli("replace_document",initial),initial,"committed")
@@ -193,11 +211,16 @@ def qualify_recovery(site,expected,source,backup_source,backup_sha):
         old.crash("pending.json",req)
         require(old.document()[0]==document and old.status(req)["pending"]==pending,
                 "independent pending identity")
-        fd=os.open(old.lock,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
-        try:
-            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            old.capture("busy")
-        finally:os.close(fd)
+        with diag.guard("G3_CAPTURE","LOCK"):
+            fd=os.open(old.lock,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
+            try:
+                fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                old.capture("busy")
+            except Exception as exc:
+                if diag.ACTIVE:diag.ACTIVE.capture(exc,"G3_CAPTURE","LOCK")
+                raise
+            finally:
+                with diag.guard("G3_CAPTURE","CLIENT_CLEANUP"):os.close(fd)
         raw,digest=old.capture()
         verified=verify_archive(raw,digest,old.expected_archive(document,receipt,canonical(pending)))
         bad=b"synthetic damaged pending"
@@ -218,74 +241,90 @@ def qualify_recovery(site,expected,source,backup_source,backup_sha):
         old.stop_old_writer()
         old_path=old.stage
         old_ids=(old.writer_uid,old.reader_uid,old.group_gid)
-    finally:old.cleanup()
+    except Exception as exc:
+        if diag.ACTIVE:diag.ACTIVE.capture(exc,"G3_CAPTURE","VERIFY")
+        raise
+    finally:
+        with diag.guard("G3_CAPTURE","LAB_CLEANUP"):old.cleanup()
     require(not old_path.exists(),"old fixture still available")
     for kind,identity in (("passwd",old_ids[0]),("passwd",old_ids[1]),("group",old_ids[2])):
         require(command(["getent",kind,str(identity)],check=False).returncode==2,"old identity remains")
     data={k:v for k,v in verified.items() if k.startswith(("synthetic-data/docs/","synthetic-data/journal/"))}
-    with tempfile.TemporaryDirectory(prefix="g3-clean-restore-") as d:
+    with diag.managed(tempfile.TemporaryDirectory(prefix="g3-clean-restore-"),"G3_RESTORE","RESTORE","RESTORE_CLEANUP") as d:
         restored=Path(d)/"restored"
-        restore_data(data,restored)
-        new=RestoreLab(site,expected,source)
+        with diag.guard("G3_RESTORE","RESTORE"):restore_data(data,restored)
+        with diag.guard("G3_RESTORE","SETUP"):new=RestoreLab(site,expected,source)
         try:
-            new.setup()
-            require(not set((new.writer_uid,new.reader_uid,new.group_gid))&set(old_ids),
-                    "roles not remapped")
-            active=new.config
-            root("rm","--",active)
-            new.config=new.maintenance_config
-            for name,raw in data.items():
-                rel=name.removeprefix("synthetic-data/")
-                require((restored/rel).read_bytes()==raw,"independent clean restore drift")
-                target=new.wdata/rel
-                new.install(target,raw,new.writer_uid,new.group_gid,"0640")
-                expected_meta=f"{new.writer_uid} {new.group_gid} 640 1 {len(raw)}"
-                require(root("stat","-c","%u %g %a %h %s",target).stdout.decode().strip()==expected_meta,
-                        "remapped file metadata")
-            for directory in (new.docs,new.journal,new.receipts):
-                require(root("stat","-c","%u %g %a",directory).stdout.decode().strip()==
-                        f"{new.writer_uid} {new.group_gid} 750","remapped directory metadata")
-            require(new.cli("replace_document",req)=={"ok":False,"error":"DENIED"},"maintenance write")
-            require(new.cli("rotate_generation",{"expected_state_sha256":"0"*64})
-                    =={"ok":False,"error":"LOCKED"},"rotation hid pending")
-            cancelled=new.cli("recover_transaction",{"generation":GEN,"request_id":req["request_id"],
-                "fingerprint":pending["fingerprint"],"action":"cancel"})
-            expected_cancel={**pending,"result":"cancelled"}
-            require(cancelled=={"ok":True,"result":{"receipt":expected_cancel,
-                "current_sha256":sha(document)}},"independent cancellation mismatch")
-            state={"documents":{"sample.md":sha(document)},
-                   "receipts":{receipt["request_id"]:sha(canonical(receipt)),
-                               req["request_id"]:sha(canonical(expected_cancel))},
-                   "generation_sha256":sha(data["synthetic-data/journal/generation.json"]),
-                   "generation":GEN}
-            expected_digest=sha(canonical(state))
-            require(new.cli("recovery_inventory",{})=={"ok":True,"result":{
-                **state,"state_sha256":expected_digest}},"restored inventory mismatch")
-            rotation=new.cli("rotate_generation",{"expected_state_sha256":expected_digest})
-            require(rotation["ok"] is True,"generation rotation failed")
-            fresh=rotation["result"]["generation"]
-            require(isinstance(fresh,str) and len(fresh)==32 and fresh!=GEN,"generation fence")
-            require(new.cli("transaction_status",{})=={"ok":False,"error":"LOCKED"},
-                    "old maintenance config not fenced")
-            require(new.document()[0]==document,"rotation changed document")
-            settings=json.loads(new.config_bytes)
-            settings.update(expected_generation=fresh,maintenance=False)
-            new.install(active,json.dumps(settings).encode(),0,0,"0644")
-            new.config=active
-            for previous in (initial,req):
-                require(new.cli("replace_document",previous)=={"ok":False,"error":"STALE_GENERATION"},
-                        "old request replayed")
-            final={**new.request(23,"new generation synthetic\n"),"generation":fresh}
-            expected_final={**pending_for(final),"result":"committed"}
-            require(new.cli("replace_document",final)=={"ok":True,"result":{"receipt":expected_final,
-                "current_sha256":sha(final["content"].encode())}},"new writer result")
+            with diag.guard("G3_RESTORE","SETUP"):new.setup()
+            with diag.guard("G3_RESTORE","RESTORE"):
+                require(not set((new.writer_uid,new.reader_uid,new.group_gid))&set(old_ids),
+                        "roles not remapped")
+                active=new.config
+                root("rm","--",active)
+                new.config=new.maintenance_config
+                for name,raw in data.items():
+                    rel=name.removeprefix("synthetic-data/")
+                    require((restored/rel).read_bytes()==raw,"independent clean restore drift")
+                    target=new.wdata/rel
+                    new.install(target,raw,new.writer_uid,new.group_gid,"0640")
+                    expected_meta=f"{new.writer_uid} {new.group_gid} 640 1 {len(raw)}"
+                    require(root("stat","-c","%u %g %a %h %s",target).stdout.decode().strip()==expected_meta,
+                            "remapped file metadata")
+                for directory in (new.docs,new.journal,new.receipts):
+                    require(root("stat","-c","%u %g %a",directory).stdout.decode().strip()==
+                            f"{new.writer_uid} {new.group_gid} 750","remapped directory metadata")
+            new.cli_operation="RECONCILE"
+            with diag.guard("G3_RESTORE","RECONCILE"):
+                require(new.cli("replace_document",req)=={"ok":False,"error":"DENIED"},"maintenance write")
+                require(new.cli("rotate_generation",{"expected_state_sha256":"0"*64})
+                        =={"ok":False,"error":"LOCKED"},"rotation hid pending")
+                cancelled=new.cli("recover_transaction",{"generation":GEN,"request_id":req["request_id"],
+                    "fingerprint":pending["fingerprint"],"action":"cancel"})
+                expected_cancel={**pending,"result":"cancelled"}
+                require(cancelled=={"ok":True,"result":{"receipt":expected_cancel,
+                    "current_sha256":sha(document)}},"independent cancellation mismatch")
+                state={"documents":{"sample.md":sha(document)},
+                       "receipts":{receipt["request_id"]:sha(canonical(receipt)),
+                                   req["request_id"]:sha(canonical(expected_cancel))},
+                       "generation_sha256":sha(data["synthetic-data/journal/generation.json"]),
+                       "generation":GEN}
+                expected_digest=sha(canonical(state))
+                require(new.cli("recovery_inventory",{})=={"ok":True,"result":{
+                    **state,"state_sha256":expected_digest}},"restored inventory mismatch")
+            new.cli_operation="ROTATE"
+            with diag.guard("G3_RESTORE","ROTATE"):
+                rotation=new.cli("rotate_generation",{"expected_state_sha256":expected_digest})
+                require(rotation["ok"] is True,"generation rotation failed")
+                fresh=rotation["result"]["generation"]
+                require(isinstance(fresh,str) and len(fresh)==32 and fresh!=GEN,"generation fence")
+                require(new.cli("transaction_status",{})=={"ok":False,"error":"LOCKED"},
+                        "old maintenance config not fenced")
+                require(new.document()[0]==document,"rotation changed document")
+            new.cli_operation="ADMIT"
+            with diag.guard("G3_RESTORE","ADMIT"):
+                settings=json.loads(new.config_bytes)
+                settings.update(expected_generation=fresh,maintenance=False)
+                new.install(active,json.dumps(settings).encode(),0,0,"0644")
+                new.config=active
+                for previous in (initial,req):
+                    require(new.cli("replace_document",previous)=={"ok":False,"error":"STALE_GENERATION"},
+                            "old request replayed")
+                final={**new.request(23,"new generation synthetic\n"),"generation":fresh}
+                expected_final={**pending_for(final),"result":"committed"}
+                require(new.cli("replace_document",final)=={"ok":True,"result":{"receipt":expected_final,
+                    "current_sha256":sha(final["content"].encode())}},"new writer result")
+            new.cli_operation="CLI"
             backup=new.probe(reader=True)
             require(backup["document"]==final["content"] and backup["pending"] is False and
                     backup["generation"]=={"schema":"keelaryn-access.generation.v1","generation":fresh}
                     and backup["receipts"]=={x["request_id"]+".json":x for x in
                                             (receipt,expected_cancel,expected_final)},"remapped reader evidence")
             verify_payload(new.stage/"src",new.source);verify_payload(new.stage/"deps",new.expected)
-        finally:new.cleanup()
+        except Exception as exc:
+            if diag.ACTIVE:diag.ACTIVE.capture(exc,"G3_RESTORE","VERIFY")
+            raise
+        finally:
+            with diag.guard("G3_RESTORE","LAB_CLEANUP"):new.cleanup()
     print(json.dumps({"g3_exact_capture":True,"g3_damaged_pending_preserved":True,
         "g3_unknown_temp_refused":True,"g3_shared_lock_and_no_inheritance":True,
         "g3_old_writer_stopped":True,"g3_clean_restore_role_remap":True,
