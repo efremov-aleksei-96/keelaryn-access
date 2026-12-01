@@ -1,0 +1,112 @@
+name: G3 synthetic qualification ad15177
+on:
+  push:
+    branches:
+      - qualification/g3-ad15177
+permissions: {}
+concurrency:
+  group: g3-recovery-once
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/qualification/g3-ad15177' && github.run_attempt == 1
+    environment: g3-recovery-once
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Verify hosted runner and fetch exact public source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_ACTIONS" = true
+          test "$(uname -m)" = x86_64
+          test "$(id -u)" != 0
+          /usr/bin/python3.12 -V
+          sudo -n true
+          work="$(mktemp -d "$RUNNER_TEMP/g3-ad15177.XXXXXXXX")"
+          mkdir -m 700 "$work/home"
+          env -i PATH=/usr/bin:/bin HOME="$work/home" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git init "$work/source"
+          cd "$work/source"
+          env -i PATH=/usr/bin:/bin HOME="$work/home" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 git fetch --depth=1 https://github.com/efremov-aleksei-96/keelaryn-access.git ad15177dfa7cff2b8c98a180f0a8d2cf04617f33
+          env -i PATH=/usr/bin:/bin HOME="$work/home" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 git -c core.hooksPath=/dev/null checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = ad15177dfa7cff2b8c98a180f0a8d2cf04617f33
+          test "$(git rev-parse HEAD^{tree})" = 5251c0a4fc4adfb784a490dfcf217bd3a6a08699
+          echo '323c95f7966f506ba7e3add3ec6436a827b91d4d009409e63cf0fec0b7bcd41d  requirements-g1-linux-cp312-x86_64.txt' | sha256sum -c -
+          test -z "$(git status --porcelain --untracked-files=all)"
+          printf 'G3_SOURCE=%s\n' "$work/source" >> "$GITHUB_ENV"
+          printf 'G3_HOME=%s\n' "$work/home" >> "$GITHUB_ENV"
+          printf 'G3_EXACT_SOURCE_PASS %s\n' "$(git rev-parse HEAD)"
+      - name: Clean hash-locked installation
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$G3_SOURCE"
+          test ! -e .venv
+          test ! -e .wheelhouse
+          env -i PATH=/usr/bin:/bin HOME="$G3_HOME" LANG=C.UTF-8 /usr/bin/python3.12 -m venv .venv
+          env -i PATH=/usr/bin:/bin HOME="$G3_HOME" LANG=C.UTF-8 PIP_CONFIG_FILE=/dev/null .venv/bin/python -B -m pip --isolated --disable-pip-version-check --no-cache-dir download --require-hashes --only-binary=:all: --index-url https://pypi.org/simple -d .wheelhouse -r requirements-g1-linux-cp312-x86_64.txt
+          env -i PATH=/usr/bin:/bin HOME="$G3_HOME" LANG=C.UTF-8 PIP_CONFIG_FILE=/dev/null .venv/bin/python -B -m pip --isolated --disable-pip-version-check --no-cache-dir install --no-index --find-links .wheelhouse --no-compile --require-hashes --only-binary=:all: -r requirements-g1-linux-cp312-x86_64.txt
+          env -i PATH=/usr/bin:/bin HOME="$G3_HOME" LANG=C.UTF-8 .venv/bin/python -I -B -m pip check
+      - name: Diagnose exact installed payload without executing SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$G3_SOURCE"
+          env -i PATH=/usr/bin:/bin HOME="$G3_HOME" LANG=C.UTF-8 PYTHONNOUSERSITE=1 .venv/bin/python -B - <<'PY'
+          import sys,sysconfig,re
+          from pathlib import Path
+          sys.path.insert(0,'tests')
+          import qualify_disposable as q
+          pins={}
+          for l in q.LOCK.read_text().splitlines():
+              if l and not l.startswith('#'):
+                  n,v,h=re.fullmatch(r'([A-Za-z0-9_.-]+)==([A-Za-z0-9_.-]+) --hash=sha256:([a-f0-9]{64})',l.split('#',1)[0].strip()).groups()
+                  pins[q.normalize(n)]=(v,h)
+          expected,generated=q.wheel_manifest(Path('.wheelhouse'),pins)
+          site=Path(sysconfig.get_paths()['purelib'])
+          actual={p.relative_to(site).as_posix() for p,st in q.regular_tree(site) if p.is_file()}
+          actual={p for p in actual if p.split('/')[0]!='pip' and not (p.split('/')[0].startswith('pip-') and p.split('/')[0].endswith('.dist-info'))}
+          print('G3_UNEXPECTED_PAYLOAD',sorted(actual-set(expected)-generated))
+          print('G3_MISSING_PAYLOAD',sorted(set(expected)-actual))
+          PY
+      - name: G3 full qualification with restricted input
+        shell: bash
+        env:
+          G3_CAPTURE_B64: ${{ secrets.G3_CAPTURE_B64 }}
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+          /usr/bin/python3.12 -I -B - <<'PY'
+          import hashlib, json, os, pathlib, stat, subprocess, sys
+          REV="ad15177dfa7cff2b8c98a180f0a8d2cf04617f33"
+          TREE="5251c0a4fc4adfb784a490dfcf217bd3a6a08699"
+          HELPER="bf1c75955b21db3ed90645cdfa81dd136d9056aff3f65eea8467bcecfe4ec10b"
+          PIN="bb00299fc045e4d262cb63ccd7699b0671e7c18b8f4a604a55e18b32a099d063"
+          LOCK="323c95f7966f506ba7e3add3ec6436a827b91d4d009409e63cf0fec0b7bcd41d"
+          try:
+              root=pathlib.Path(os.environ["G3_SOURCE"])
+              temp=pathlib.Path(os.environ["RUNNER_TEMP"]).resolve()
+              home=os.environ["G3_HOME"]
+              if (root!=root.resolve() or root==temp or not root.is_relative_to(temp) or not root.is_dir()
+                      or os.geteuid()==0 or os.environ.get("GITHUB_ACTIONS")!="true"
+                      or os.environ.get("RUNNER_ENVIRONMENT")!="github-hosted"):
+                  raise RuntimeError("source gate")
+              env={"PATH":"/usr/bin:/bin","HOME":home,"LANG":"C.UTF-8","GIT_CONFIG_NOSYSTEM":"1","GIT_TERMINAL_PROMPT":"0"}
+              for arg,pin in (("HEAD",REV),("HEAD^{tree}",TREE)):
+                  result=subprocess.run(["git","rev-parse",arg],cwd=root,env=env,capture_output=True,timeout=10)
+                  if result.returncode!=0 or result.stdout.decode().strip()!=pin:raise RuntimeError("source gate")
+              helper=root/"tests/qualification_diagnostics.py"
+              if helper.resolve()!=helper or not stat.S_ISREG(helper.lstat().st_mode):raise RuntimeError("source gate")
+              data=helper.read_bytes()
+              if hashlib.sha256(data).hexdigest()!=HELPER:raise RuntimeError("source gate")
+              scope={"__name__":"qualification_diagnostics","__file__":str(helper)}
+              exec(compile(data,str(helper),"exec"),scope)
+              result=scope["run_wrapper"](REV,TREE,LOCK,PIN,root,temp,home)
+          except Exception:
+              print("G3_DIAG_V1 "+json.dumps({"kind":"PRIMARY","context":"WRAPPER","operation":"SOURCE","reason":"UNKNOWN",
+                    "pid_relation":"NA","launcher_state":"NA"},sort_keys=True,separators=(",",":")),flush=True)
+              sys.exit(1)
+          sys.exit(result)
+          PY
