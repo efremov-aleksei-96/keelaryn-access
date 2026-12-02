@@ -1,0 +1,32 @@
+name: Public synthetic PAM aggregate gate
+on:
+  push:
+    branches:
+      - qualification/pam-delta-2b5d0e3
+permissions: {}
+jobs:
+  pam-gate:
+    if: github.repository == 'efremov-aleksei-96/keelaryn-access' && github.event_name == 'push' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Observe authenticated no-channel transport
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS" = true
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_REF" = refs/heads/qualification/pam-delta-2b5d0e3
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$(id -u)" != 0
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          work="$(mktemp -d "$RUNNER_TEMP/pam-public.XXXXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          clean_git() { env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$work" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 git -C "$work" "$@"; }
+          clean_git init -q
+          clean_git -c credential.helper= fetch --no-tags --depth=2 https://github.com/efremov-aleksei-96/keelaryn-access.git "$GITHUB_SHA"
+          test "$(clean_git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          test "$(clean_git rev-parse "$GITHUB_SHA^")" = "2b5d0e30111faf9af293a71f282b3446e67d366e"
+          clean_git show "$GITHUB_SHA:pam_aggregate_gate.py" > "$work/gate.py"
+          clean_git show "2b5d0e30111faf9af293a71f282b3446e67d366e:f03_ssh_delta.py" > "$work/helper.py"
+          env -i PATH=/usr/bin:/bin LANG=C.UTF-8 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_REF="$GITHUB_REF" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" /usr/bin/python3 -I -B -S "$work/gate.py" "$work/helper.py"
