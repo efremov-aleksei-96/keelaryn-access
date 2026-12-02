@@ -1,0 +1,32 @@
+name: F02 public CLI qualification
+on:
+  push:
+    branches:
+      - qualification/f02-cli-62a6271
+permissions: {}
+jobs:
+  public-cli:
+    if: github.repository == 'efremov-aleksei-96/keelaryn-access' && github.run_attempt == 1 && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Exact public source and isolated CLI qualification
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS" = true
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_REF" = refs/heads/qualification/f02-cli-62a6271
+          test "$(id -u)" != 0
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          work="$(mktemp -d "$RUNNER_TEMP/f02-public.XXXXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          clean_git() { env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$work" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 git -C "$work" "$@"; }
+          clean_git init -q
+          clean_git -c credential.helper= fetch --no-tags --depth=2 https://github.com/efremov-aleksei-96/keelaryn-access.git "$GITHUB_SHA"
+          test "$(clean_git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          test "$(clean_git rev-parse "$GITHUB_SHA^")" = "62a627124e88ac8baf89659c9fb140e01ec36c78"
+          clean_git show "$GITHUB_SHA:f02_cli.py" > "$work-pilot.py"
+          trap 'rm -f -- "$work-pilot.py"; rm -rf -- "$work"' EXIT
+          clean_git checkout -q --detach "62a627124e88ac8baf89659c9fb140e01ec36c78"
+          env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /usr/bin/python3 -I -B -S "$work-pilot.py" --disposable-vm "$work"
