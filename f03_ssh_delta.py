@@ -65,6 +65,7 @@ class Lab:
         self.procs=[]
         self.start=None
         self.cg=None
+        self.privsep_created=None
 
     def put(self, name, data, mode="0644", group="0"):
         p=self.stage/name
@@ -225,9 +226,37 @@ ForceCommand {self.force}
 Subsystem sftp internal-sftp
 """
         self.sshcfg=self.put("sshd_config",conf)
-        run(["/usr/sbin/sshd","-t","-f",self.sshcfg],root=True)
-        effective=run(["/usr/sbin/sshd","-T","-f",self.sshcfg,
-                       "-C","user="+self.user+",host=localhost,addr=127.0.0.1"],root=True).stdout.decode()
+        # Validation of the new synthetic config only. Never edit the host
+        # daemon, its configuration, keys or service state. Ubuntu's compiled
+        # privilege-separation directory can be absent on an idle hosted VM.
+        args=["/usr/sbin/sshd","-e","-t","-f",self.sshcfg]
+        result=run(args,root=True,check=False)
+        if result.returncode:
+            msg=result.stderr.decode("utf-8",errors="replace").strip()
+            print("LAB_SSHD_CONFIG_ERROR",json.dumps(msg[:800]),flush=True)
+            if msg=="Missing privilege separation directory: /run/sshd":
+                privsep=Path("/run/sshd")
+                require(not privsep.exists() and not privsep.is_symlink() and
+                        run(["systemctl","is-active","ssh.service"],check=False).stdout.strip()
+                        ==b"inactive","privsep preparation not safe")
+                run(["mkdir","-m","0755","--",privsep],root=True)
+                q=privsep.lstat()
+                require(stat.S_ISDIR(q.st_mode) and q.st_uid==q.st_gid==0 and
+                        stat.S_IMODE(q.st_mode)==0o755,"privsep metadata")
+                self.privsep_created=(q.st_dev,q.st_ino)
+                print("LAB_PRIVSEP_PREPARED",flush=True)
+                result=run(args,root=True,check=False)
+                if result.returncode:
+                    print("LAB_SSHD_CONFIG_ERROR_AFTER_PREP",
+                          json.dumps(result.stderr.decode("utf-8",errors="replace")[:800]),flush=True)
+            require(result.returncode==0,"synthetic sshd config rejected")
+        print("LAB_SSHD_CONFIG_VALID",flush=True)
+        er=run(["/usr/sbin/sshd","-T","-f",self.sshcfg,
+                "-C","user="+self.user+",host=localhost,addr=127.0.0.1"],root=True,check=False)
+        if er.returncode:
+            print("LAB_EFFECTIVE_CONFIG_ERROR",json.dumps(er.stderr.decode("utf-8",errors="replace")[:800]),flush=True)
+        require(er.returncode==0,"effective config rejected")
+        effective=er.stdout.decode()
         e=dict(x.split(" ",1) for x in effective.splitlines() if " " in x)
         expected={"authenticationmethods":"publickey","passwordauthentication":"no",
                   "kbdinteractiveauthentication":"no","hostbasedauthentication":"no",
@@ -237,8 +266,10 @@ Subsystem sftp internal-sftp
                   "maxsessions":"1","strictmodes":"yes","forcecommand":self.force,
                   "authorizedkeysfile":str(self.auth),"authorizedkeyscommand":"none",
                   "trustedusercakeys":"none","allowusers":self.user}
-        require(all(e.get(k)==v for k,v in expected.items()) and "acceptenv" not in e,
-                "effective SSH settings")
+        mismatches=[k for k,v in expected.items() if e.get(k)!=v]
+        if mismatches or "acceptenv" in e:
+            print("LAB_EFFECTIVE_MISMATCH",json.dumps({"keys":mismatches,"acceptenv":"acceptenv" in e}),flush=True)
+        require(not mismatches and "acceptenv" not in e,"effective SSH settings")
         passed("R01_effective_config")
         run(["systemd-run","--quiet","--unit="+self.unit,"--service-type=exec",
              "--property=MemoryMax=256M","--property=MemorySwapMax=0",
@@ -427,6 +458,11 @@ raise SystemExit(0 if all(d.values()) else 1)
         r=run(["runuser","-u",self.user,"--",*self.payload,"-c",probe,
                self.stage/"docs/sample.md",self.hidden,self.cfg,
                self.stage/"src/keelaryn_access/cli.py"],root=True,check=False)
+        if r.returncode:
+            # The probe uses fixed public bytes and booleans only.
+            print("LAB_OS_PROBE_ERROR",json.dumps({"exit":r.returncode,
+                  "stdout":r.stdout.decode("utf-8",errors="replace")[:800],
+                  "stderr":r.stderr.decode("utf-8",errors="replace")[:800]}),flush=True)
         require(r.returncode==0,"OS negative control failure")
         d=json.loads(r.stdout)
         require(set(d)=={"read","hidden","write","config_write","source_write",
@@ -565,6 +601,15 @@ raise SystemExit(0 if all(d.values()) else 1)
                     "nested mount")
             run(["rm","-rf","--one-file-system","--",self.stage],root=True)
             require(not self.stage.exists(),"stage remains")
+        if self.privsep_created:
+            q=Path("/run/sshd")
+            st=q.lstat()
+            require(stat.S_ISDIR(st.st_mode) and st.st_uid==st.st_gid==0 and
+                    (st.st_dev,st.st_ino)==self.privsep_created and
+                    run(["systemctl","is-active","ssh.service"],check=False).stdout.strip()
+                    ==b"inactive","privsep cleanup ownership/state")
+            run(["rmdir","--",q],root=True)
+            require(not q.exists(),"privsep remains")
 
 def main():
     require(len(sys.argv)==4 and sys.argv[1]=="--disposable-hosted-ssh-delta" and
@@ -591,6 +636,7 @@ def main():
             lab.cases()
         finally:
             lab.cleanup()
+            print("LAB_CLEANUP_COMPLETE",flush=True)
         passed("R05_cleanup")
     require(f02.source_check(repo)==before,"source drift")
     passed("R07_source_unchanged")
