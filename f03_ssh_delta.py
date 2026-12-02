@@ -276,6 +276,7 @@ Subsystem sftp internal-sftp
              "--property=CPUQuota=25%","--property=TasksMax=32",
              "--property=RuntimeMaxSec=180s","--property=TimeoutStopSec=5s",
              "--property=KillMode=control-group","--property=Restart=no",
+             "--property=PrivateIPC=yes",
              "--property=LimitCORE=0","--property=LimitNOFILE=128",
              "/usr/sbin/sshd","-D","-e","-f",self.sshcfg],root=True)
         self.unit_started=True
@@ -298,6 +299,11 @@ Subsystem sftp internal-sftp
         require(cg=="/system.slice/"+self.unit,"cgroup path")
         self.cg=Path("/sys/fs/cgroup"+cg)
         self.check_limits()
+        require(self.prop("PrivateIPC")=="yes","private IPC not configured")
+        self.ipc_ns=run(["readlink","/proc/"+self.prop("MainPID")+"/ns/ipc"],root=True).stdout.decode().strip()
+        require(re.fullmatch(r"ipc:\[\d+\]",self.ipc_ns) and
+                self.ipc_ns!=os.readlink("/proc/self/ns/ipc"),"listener IPC namespace")
+        print("LAB_IPC_NAMESPACE",json.dumps({"separate_from_observer":True}),flush=True)
         print("LAB_RUNTIME",json.dumps({"uid":self.uid,"gid":self.gid,
               "python":platform.python_version(),"profile":"enforce","loopback":True,
               "usepam":False,"cpu":"25%","memory":268435456,"swap":0,"tasks":32}),flush=True)
@@ -410,6 +416,9 @@ Subsystem sftp internal-sftp
                 cgroup=run(["cat",pp/"cgroup"],root=True).stdout.decode().strip()
                 require(cgroup=="0::/system.slice/"+self.unit,"actual payload cgroup")
                 self.check_limits()
+                ns=run(["readlink",pp/"ns/ipc"],root=True).stdout.decode().strip()
+                require(ns==self.ipc_ns and ns!=os.readlink("/proc/self/ns/ipc"),
+                        "reader IPC namespace")
                 for reader_pid in run(["pgrep","-u",str(self.uid)],root=True).stdout.split():
                     q=Path("/proc")/str(int(reader_pid))
                     require(run(["cat",q/"cgroup"],root=True).stdout.decode().strip()==cgroup,
@@ -417,7 +426,8 @@ Subsystem sftp internal-sftp
                 require(proc.poll() is None and run(["cat",pp/"cmdline"],root=True).stdout.split(b"\0")==expected,
                         "process identity drift")
                 print("OBSERVED_READER",json.dumps({"uid":self.uid,"profile":"enforce",
-                     "nnp":True,"caps_zero":True,"stdio_only":True,"cgroup":True}),flush=True)
+                     "nnp":True,"caps_zero":True,"stdio_only":True,"cgroup":True,
+                     "private_ipc":True}),flush=True)
                 return
             time.sleep(.05)
         raise RuntimeError("no observed reader")
