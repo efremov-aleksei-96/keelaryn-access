@@ -47,6 +47,24 @@ def response_diagnostics(unit,proc,expected_code):
                           "stderr_repr":repr(bytes(buffers[proc.stderr]))}),flush=True)
         raise
 
+def normalize_public_package(src, source):
+    # Exact F02-only public staging package, never the checkout/private tree.
+    require(source and all(Path(name).parent == Path("keelaryn_access")
+                           for name in source), "unexpected fixture layout")
+    package = src / "keelaryn_access"
+    require(package.resolve(strict=True) == package, "unsafe fixture path")
+    fd = os.open(package, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        require(st.st_uid == os.geteuid() and st.st_gid == os.getegid(),
+                "unexpected fixture owner")
+        if stat.S_IMODE(st.st_mode) != 0o755:
+            os.fchmod(fd, 0o755)
+        require(stat.S_IMODE(os.fstat(fd).st_mode) == 0o755,
+                "fixture directory mode")
+    finally:
+        os.close(fd)
+
 def git(repo, *args):
     return subprocess.check_output(["git", "-C", str(repo), *args],
                                    env=ENV, timeout=15)
@@ -149,6 +167,7 @@ def main():
             self.cgroups=[]
         def setup(self):
             super().setup()
+            normalize_public_package(self.stage/"src", source)
             with tempfile.TemporaryDirectory(prefix="f02-public-") as d:
                 p=Path(d)/"sample"
                 p.write_bytes(SAMPLE)
