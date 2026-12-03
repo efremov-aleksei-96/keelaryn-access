@@ -5,6 +5,7 @@ Portable invocation after source verification: python3 -I -B -S f02_cli.py
 --disposable-vm /absolute/path/to/exact-G1-checkout
 The flag is operator attestation, not proof of disposability.
 """
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -31,6 +32,20 @@ SHA = hashlib.sha256(SAMPLE).hexdigest()
 def require(ok, message):
     if not ok:
         raise RuntimeError(message)
+
+@contextmanager
+def response_diagnostics(unit,proc,expected_code):
+    buffers={proc.stdout:bytearray(),proc.stderr:bytearray()}
+    try:
+        yield buffers
+    except Exception as exc:
+        # Public synthetic output only. Preserve collected bytes, not unread data.
+        print(json.dumps({"F02_response_failure":unit,
+                          "actual_exit":proc.returncode,"expected_exit":expected_code,
+                          "error":type(exc).__name__,
+                          "stdout_repr":repr(bytes(buffers[proc.stdout])),
+                          "stderr_repr":repr(bytes(buffers[proc.stderr]))}),flush=True)
+        raise
 
 def git(repo, *args):
     return subprocess.check_output(["git", "-C", str(repo), *args],
@@ -202,23 +217,23 @@ cgroup=(p/'cgroup').read_text(),start=(p/'stat').read_text().rsplit(')',1)[1].sp
             with subprocess.Popen(argv,env=ENV,cwd=repo,stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE,stderr=subprocess.PIPE) as proc:
                 try:
-                    self.observe(unit,proc,argv)
-                    proc.stdin.write(raw);proc.stdin.close()
-                    buffers={proc.stdout:bytearray(),proc.stderr:bytearray()}
-                    with selectors.DefaultSelector() as sel:
-                        for f in buffers: sel.register(f,selectors.EVENT_READ)
-                        deadline=time.monotonic()+12
-                        while sel.get_map():
-                            remain=deadline-time.monotonic()
-                            require(remain>0,"output timeout")
-                            for key,_ in sel.select(remain):
-                                chunk=os.read(key.fd,8192)
-                                if not chunk: sel.unregister(key.fileobj);continue
-                                buf=buffers[key.fileobj];buf.extend(chunk)
-                                require(len(buf)<=98305,"output bound")
-                    require(proc.wait(timeout=3)==expected_code and not buffers[proc.stderr],
-                            "exit/stderr")
-                    return json.loads(buffers[proc.stdout])
+                    with response_diagnostics(unit,proc,expected_code) as buffers:
+                        self.observe(unit,proc,argv)
+                        proc.stdin.write(raw);proc.stdin.close()
+                        with selectors.DefaultSelector() as sel:
+                            for f in buffers: sel.register(f,selectors.EVENT_READ)
+                            deadline=time.monotonic()+12
+                            while sel.get_map():
+                                remain=deadline-time.monotonic()
+                                require(remain>0,"output timeout")
+                                for key,_ in sel.select(remain):
+                                    chunk=os.read(key.fd,8192)
+                                    if not chunk: sel.unregister(key.fileobj);continue
+                                    buf=buffers[key.fileobj];buf.extend(chunk)
+                                    require(len(buf)<=98305,"output bound")
+                        require(proc.wait(timeout=3)==expected_code and not buffers[proc.stderr],
+                                "exit/stderr")
+                        return json.loads(buffers[proc.stdout])
                 finally:
                     if proc.poll() is None: proc.kill()
         def request(self,name,args,expected):
