@@ -307,6 +307,39 @@ Subsystem sftp internal-sftp
               "usepam":False,"cpu":"25%","memory":268435456,"swap":0,"tasks":32}),flush=True)
         passed("Q1_window_config_limits")
 
+    def stop(self):
+        # Natural timeout is a failed service result, not evidence of live
+        # processes. Preserve the timeout witness before clearing that state.
+        if not getattr(self,"natural_closed",False):
+            return super().stop()
+        require(self.unit_started and self.cg is not None,"natural cleanup identity")
+        def empty():
+            require(not self.cg.exists() or "populated 0" in
+                    (self.cg/"cgroup.events").read_text().splitlines(),"cleanup cgroup populated")
+            require(run(["pgrep","-u",str(self.uid)],root=True,check=False).returncode==1,
+                    "cleanup reader processes remain")
+            listeners=run(["ss","-H","-ltnp"],root=True).stdout.decode().splitlines()
+            require(not any("127.0.0.1:"+str(self.port) in l.split() for l in listeners),
+                    "cleanup listener remains")
+        empty()
+        load=self.prop("LoadState")
+        before="not-found" if load=="not-found" else self.prop("ActiveState")
+        require(before in ("not-found","failed","inactive"),"unexpected timeout unit state")
+        if load!="not-found":
+            require(self.prop("MainPID")=="0" and self.prop("Result")=="timeout",
+                    "timeout result changed before cleanup")
+        if before=="failed":
+            run(["systemctl","reset-failed",self.unit],root=True)
+        load=self.prop("LoadState")
+        after="not-found" if load=="not-found" else self.prop("ActiveState")
+        require(after in ("not-found","inactive") and
+                (load=="not-found" or self.prop("MainPID")=="0"),"unit metadata not cleared")
+        empty()
+        self.unit_started=False
+        print("NATURAL_TIMEOUT_CLEANUP_VERIFIED",
+              json.dumps({"before":before,"after":after,"no_listener":True,
+                          "empty_cgroup":True,"no_reader_processes":True}),flush=True)
+
     def consume(self):
         # A root-owned exclusive creation in a unique lab directory;
         # no second start and no recovery of the consumed admission.
@@ -462,6 +495,7 @@ Subsystem sftp internal-sftp
         r=run(self.client(),data=raw,check=False)
         require(r.returncode==255 and not r.stdout,"post-expiry access")
         print("NATURAL_CLOSED",json.dumps({"result":"timeout","before_hard_expiry":True,"no_listener":True,"empty_cgroup":True,"control_alive":True}),flush=True)
+        self.natural_closed=True
         passed("Q2_natural_closed")
         require(not self.consume(),"consumed admission reopened")
         require(self.fixture()==self.before,"fixture drift")

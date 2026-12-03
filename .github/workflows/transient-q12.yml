@@ -25,9 +25,10 @@ jobs:
           mkdir "$work/g1"
           clean_git() { env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$work" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 git -C "$work/g1" "$@"; }
           clean_git init -q
-          clean_git -c credential.helper= fetch --no-tags --depth=6 https://github.com/efremov-aleksei-96/keelaryn-access.git "$GITHUB_SHA"
+          clean_git -c credential.helper= fetch --no-tags --depth=7 https://github.com/efremov-aleksei-96/keelaryn-access.git "$GITHUB_SHA"
           test "$(clean_git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
-          test "$(clean_git rev-parse "$GITHUB_SHA^")" = "2b5d0e30111faf9af293a71f282b3446e67d366e"
+          test "$(clean_git rev-parse "$GITHUB_SHA^")" = "cb88ff4d2bfde939069d69a22272219977171422"
+          test "$(clean_git rev-parse "$GITHUB_SHA^^")" = "2b5d0e30111faf9af293a71f282b3446e67d366e"
           clean_git show "$GITHUB_SHA:transient_q12.py" > "$work/delta.py"
           clean_git show "2b5d0e30111faf9af293a71f282b3446e67d366e:f03_ssh_delta.py" > "$work/f03.py"
           clean_git show "2bf21a962bc9b5240f8edfc90110433c6c63fb62:f02_cli.py" > "$work/f02.py"
